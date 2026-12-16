@@ -19,6 +19,22 @@ def deck():
     secrets.SystemRandom().shuffle(cards)
     return cards
 
+def settle_return(player,dealer,cards,wager):
+    """Return stake-inclusive winnings, with natural blackjack priority."""
+    natural=len(player)==2 and score(player)==21
+    dealer_natural=len(dealer)==2 and score(dealer)==21
+    if not natural and not dealer_natural and score(player)<=21:
+        while score(dealer)<17:
+            dealer.append(cards.pop())
+    ps,ds=score(player),score(dealer)
+    if ps>21 or (dealer_natural and not natural):
+        return 0
+    if natural and not dealer_natural:
+        return wager*5//2
+    if ds>21 or ps>ds:
+        return wager*2
+    return wager if ps==ds else 0
+
 class Controls(discord.ui.View):
     def __init__(self,cog,game,owner,revision):
         super().__init__(timeout=180)
@@ -71,11 +87,8 @@ class Blackjack(commands.Cog):
                 for row in rows:
                     state=json.loads(row["state"])
                     p,d,cards=state["player"],state["dealer"],state["deck"]
-                    while score(d)<17 and score(p)<=21:
-                        d.append(cards.pop())
-                    ps,ds=score(p),score(d)
                     wager=row["wager"]
-                    payout=0 if ps>21 else wager*2 if ds>21 or ps>ds else wager if ps==ds else 0
+                    payout=settle_return(p,d,cards,wager)
                     await db.payout(c,row["guild_id"],row["user_id"],row["game_id"]+":result","blackjack:result",payout)
                     await c.execute("DELETE FROM rc_blackjack WHERE guild_id=$1 AND user_id=$2",row["guild_id"],row["user_id"])
         except Exception:
@@ -98,7 +111,7 @@ class Blackjack(commands.Cog):
                 await self.schema(c)
                 g,u=i.guild_id,i.user.id
                 await db.account(c,g,u)
-                row=await c.fetchrow("SELECT * FROM rc_blackjack WHERE guild_id=$1 AND user_id=$2 FOR UPDATE",g,u)
+                row=await c.fetchrow("SELECT *,expires<=clock_timestamp() AS expired FROM rc_blackjack WHERE guild_id=$1 AND user_id=$2 FOR UPDATE",g,u)
                 if row is None:
                     if action!="start" or not wager:
                         raise EconomyError("No active blackjack game.")
@@ -114,28 +127,17 @@ class Blackjack(commands.Cog):
                 p,d,cards=state["player"],state["dealer"],state["deck"]
                 natural=len(p)==2 and score(p)==21
                 dealer_natural=len(d)==2 and score(d)==21
-                if action=="hit" and row is not None and not natural and not dealer_natural:
+                expired=bool(row and row["expired"])
+                if action=="hit" and row is not None and not expired and not natural and not dealer_natural:
                     p.append(cards.pop())
                     state["revision"]=state.get("revision",0)+1
-                finished=natural or dealer_natural or score(p)>=21 or action=="stand"
+                finished=expired or natural or dealer_natural or score(p)>=21 or action=="stand"
                 if finished:
-                    if not natural and not dealer_natural and score(p)<=21:
-                        while score(d)<17:
-                            d.append(cards.pop())
+                    payout=settle_return(p,d,cards,wager)
                     ps,ds=score(p),score(d)
-                    if ps>21 or (dealer_natural and not natural):
-                        payout=0
-                    elif natural and not dealer_natural:
-                        payout=wager*5//2
-                    elif ds>21 or ps>ds:
-                        payout=wager*2
-                    elif ps==ds:
-                        payout=wager
-                    else:
-                        payout=0
                     await db.payout(c,g,u,game+":result","blackjack:result",payout)
                     await c.execute("DELETE FROM rc_blackjack WHERE guild_id=$1 AND user_id=$2",g,u)
-                    body=f"Player: {p} ({ps})\\nDealer: {d} ({ds})\\nReturn: {payout:,} RC"
+                    body=("Time expired — automatically stood.\\n" if expired else "")+f"Player: {p} ({ps})\\nDealer: {d} ({ds})\\nReturn: {payout:,} RC"
                 else:
                     await c.execute("""INSERT INTO rc_blackjack(guild_id,user_id,game_id,wager,state) VALUES($1,$2,$3,$4,$5)
                         ON CONFLICT(guild_id,user_id) DO UPDATE SET state=EXCLUDED.state,expires=now()+interval '3 minutes'""",g,u,game,wager,json.dumps(state))
@@ -152,3 +154,4 @@ class Blackjack(commands.Cog):
 
 async def setup(bot):
     await bot.add_cog(Blackjack(bot))
+
