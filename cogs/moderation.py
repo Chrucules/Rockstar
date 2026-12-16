@@ -6,7 +6,8 @@ import time
 from collections import OrderedDict
 from datetime import timedelta
 
-from utils.embeds import success, error, create_embed
+from utils.embeds import section_helpers
+create_embed, success, error, info = section_helpers("Security")
 from utils.permissions import can_target
 
 
