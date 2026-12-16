@@ -1,4 +1,5 @@
 import discord
+from utils.embeds import branded_embed
 import json
 from utils.poker import shuffled_deck, best_hand, distribute_pots, validate_chips
 from discord import app_commands
@@ -74,7 +75,7 @@ class Poker(commands.Cog):
                 body=await action(db,c,i.guild_id,i.user.id)
         except EconomyError as exc:
             body=str(exc)
-        await i.followup.send(embed=discord.Embed(title="⭐ Poker",description=body,color=0xFFD700),ephemeral=True)
+        await i.followup.send(embed=branded_embed(section="Casino", title="⭐ Poker",description=body,color=0xFFD700),ephemeral=True)
 
     async def seat(self,db,c,g,u,table,op):
         if await c.fetchval("SELECT 1 FROM rc_poker_seats WHERE guild_id=$1 AND user_id=$2",g,u):
