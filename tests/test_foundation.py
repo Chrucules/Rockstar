@@ -181,12 +181,13 @@ class FoundationTests(unittest.IsolatedAsyncioTestCase):
     async def test_actual_bot_setup_hook_on_disposable_database(self):
         from bot import Rockstar
         from cogs import owner
+        import config
         # Each test owns this schema; never use a deployment DATABASE_URL.
         uri=urlsplit(TEST_URL)
         query=dict(parse_qsl(uri.query))
         query["search_path"]=self.schema
         isolated=urlunsplit((uri.scheme,uri.netloc,uri.path,urlencode(query),uri.fragment))
-        with TemporaryDirectory() as temp,patch.dict(os.environ,{"DATABASE_URL":isolated}),patch.object(owner,"DATABASE_PATH",str(Path(temp)/"safety.db")):
+        with TemporaryDirectory() as temp,patch.dict(os.environ,{"DATABASE_URL":isolated}),patch.object(owner,"DATABASE_PATH",str(Path(temp)/"safety.db")),patch.object(config,"TEST_GUILD_ID",None):
             bot=Rockstar()
             bot.tree.sync=AsyncMock(return_value=[])
             async with bot:
@@ -194,7 +195,7 @@ class FoundationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(bot.cogs),25)
                 self.assertIsNotNone(bot.get_cog("Economy").db.pool)
                 self.assertEqual(len(bot.tree.get_commands()),89)
-                bot.tree.sync.assert_awaited_once()
+                bot.tree.sync.assert_awaited_once_with()
                 self.assertEqual((await bot.get_cog("Economy").db.balance(1,999))["wallet"],1000)
 
     async def test_safety_snapshot_survives_restart_and_stale_sqlite_is_not_reimported(self):
@@ -548,3 +549,60 @@ class FoundationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.db.balance(1,10))["wallet"],9500)
         async with self.db.pool.acquire() as c:
             self.assertFalse(await c.fetchval("SELECT 1 FROM rc_businesses"))
+
+    async def test_crime_reward_overflow_reserved_and_replay_rejected(self):
+        from cogs.rewards_extra import RewardsExtra
+        cog=RewardsExtra(self.bot)
+        async with self.db.pool.acquire() as c,c.transaction():
+            await self.db.change(c,1,10,"fund","owner:add",999999000)
+        i=self.interaction(10)
+        with patch("cogs.rewards_extra.secrets.randbelow",return_value=0):
+            await cog.crime.callback(cog,i)
+        self.assertEqual((await self.db.balance(1,10))["wallet"],1000000000)
+        async with self.db.pool.acquire() as c:
+            self.assertEqual(await c.fetchval("SELECT amount FROM rc_pending_payouts WHERE operation_id=$1",str(i.id)),1000)
+            self.assertEqual(await c.fetchval("SELECT amount FROM rc_payout_totals WHERE operation_id=$1",str(i.id)),1000)
+            # A replay after cooldown expires still cannot receive a second award.
+            await c.execute("UPDATE rc_cooldowns SET available_at=now()-interval '1 second' WHERE reward='crime'")
+        with patch("cogs.rewards_extra.secrets.randbelow",return_value=0):
+            await cog.crime.callback(cog,i)
+        async with self.db.pool.acquire() as c:
+            self.assertEqual(await c.fetchval("SELECT sum(amount) FROM rc_pending_payouts"),1000)
+        await self.db.move(1,10,"deposit",1000,True)
+        self.assertEqual(await self.db.claim_payouts(1,10,"claim"),(1000,0))
+
+    async def test_cosmetic_unlock_survives_failed_equip_and_restart(self):
+        from cogs.cosmetics import Cosmetics
+        from unittest.mock import MagicMock
+        import discord
+        class Top:
+            def __gt__(self,other):
+                return True
+        role=MagicMock(id=99,managed=False,permissions=discord.Permissions.none())
+        role.is_default.return_value=False
+        guild=SimpleNamespace(id=1,owner_id=10,channels=[],
+            me=SimpleNamespace(top_role=Top(),guild_permissions=discord.Permissions(manage_roles=True)),
+            get_role=lambda _:role)
+        def interaction(user):
+            i=self.interaction(user)
+            i.guild=guild
+            i.user.add_roles=AsyncMock()
+            i.user.remove_roles=AsyncMock()
+            return i
+        original=Cosmetics(self.bot)
+        await original.configure.callback(original,interaction(10),role,200)
+        await asyncio.gather(*(original.buy.callback(original,interaction(20),role,200) for _ in range(2)))
+        self.assertEqual((await self.db.balance(1,20))["wallet"],800)
+        failed=interaction(20)
+        failed.user.add_roles.side_effect=discord.Forbidden(SimpleNamespace(status=403,reason="Forbidden"),"test")
+        await original.equip.callback(original,failed,role)
+        failed.user.add_roles.assert_awaited_once()
+        new=Cosmetics(self.bot)
+        equipped=interaction(20)
+        await new.equip.callback(new,equipped,role)
+        equipped.user.add_roles.assert_awaited_once_with(role,reason="Rockstar purchased cosmetic role")
+        await new.unequip.callback(new,equipped,role)
+        equipped.user.remove_roles.assert_awaited_once_with(role,reason="Rockstar cosmetic unequip")
+        async with self.db.pool.acquire() as c:
+            self.assertEqual(await c.fetchval("SELECT count(*) FROM rc_cosmetic_unlocks"),1)
+        self.assertEqual((await self.db.balance(1,20))["wallet"],800)
