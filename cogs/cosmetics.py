@@ -1,5 +1,6 @@
 """Optional, non-transferable cosmetic Discord role unlocks."""
 import discord
+from utils.embeds import branded_embed
 from discord import app_commands
 from discord.ext import commands
 
@@ -55,7 +56,7 @@ class Cosmetics(commands.Cog):
             result="Rockstar cannot manage that role. Any purchased unlock is preserved."
         except discord.HTTPException:
             result="Discord could not update the role. Try again; any purchased unlock is preserved."
-        await i.followup.send(embed=discord.Embed(title="⭐ Rockstar Cosmetics",description=result,color=0xFFD700),
+        await i.followup.send(embed=branded_embed(section="Marketplace", title="⭐ Rockstar Cosmetics",description=result,color=0xFFD700),
                                ephemeral=True,allowed_mentions=discord.AllowedMentions.none())
 
     @cosmetic.command(name="configure",description="Server manager: list an existing cosmetic role for RC")
