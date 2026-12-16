@@ -4,7 +4,7 @@ from discord.ext import commands
 from utils.database import EconomyError
 
 class RPSDuel(commands.Cog):
-    duel=app_commands.Group(name="rpsduel",description="Challenge another player to free RPS",guild_only=True)
+    duel=app_commands.Group(name="rpsduel",description="Challenge another player to RPS",guild_only=True)
     def __init__(self,bot):
         self.bot=bot
 
@@ -23,7 +23,15 @@ class RPSDuel(commands.Cog):
                     accepted BOOLEAN NOT NULL DEFAULT false,
                     first_move TEXT,second_move TEXT,
                     expires TIMESTAMPTZ NOT NULL DEFAULT now()+interval '5 minutes')""")
-                await c.execute("DELETE FROM rc_rps_duels WHERE expires<=now()")
+                await c.execute("ALTER TABLE rc_rps_duels ADD COLUMN IF NOT EXISTS wager BIGINT NOT NULL DEFAULT 0")
+                await c.execute("ALTER TABLE rc_rps_duels ADD COLUMN IF NOT EXISTS settled BOOLEAN NOT NULL DEFAULT false")
+                expired=await c.fetch("SELECT * FROM rc_rps_duels WHERE expires<=now() AND NOT settled FOR UPDATE")
+                for row in expired:
+                    if row["accepted"] and row["wager"]:
+                        for uid in sorted((row["challenger"],row["opponent"])):
+                            await economy.db.change(c,row["guild_id"],uid,f"rps:{row['id']}:refund:{uid}","rps:result",row["wager"])
+                    await c.execute("DELETE FROM rc_rps_duels WHERE id=$1",row["id"])
+                await c.execute("DELETE FROM rc_rps_duels WHERE expires<=now() AND settled")
                 body=await action(c)
         except EconomyError as exc:
             body=str(exc)
@@ -35,13 +43,13 @@ class RPSDuel(commands.Cog):
             raise EconomyError("Challenge unavailable.")
         return row
 
-    @duel.command(name="challenge",description="Create a free match with another player")
-    async def challenge(self,interaction:discord.Interaction,member:discord.Member):
+    @duel.command(name="challenge",description="Create a match with an optional RC wager")
+    async def challenge(self,interaction:discord.Interaction,member:discord.Member,wager:app_commands.Range[int,0,1000000]=0):
         async def action(c):
             if member.bot or member.id==interaction.user.id:
                 raise EconomyError("Choose another human player.")
-            await c.execute("INSERT INTO rc_rps_duels(id,guild_id,challenger,opponent) VALUES($1,$2,$3,$4)",interaction.id,interaction.guild_id,interaction.user.id,member.id)
-            return f"Challenge created. Send {member.display_name} this match ID: {interaction.id}. Expires in five minutes."
+            await c.execute("INSERT INTO rc_rps_duels(id,guild_id,challenger,opponent,wager) VALUES($1,$2,$3,$4,$5)",interaction.id,interaction.guild_id,interaction.user.id,member.id,wager)
+            return f"Challenge created for {wager:,} RC per player. Send {member.display_name} this match ID: {interaction.id}. Expires in five minutes."
         await self.run(interaction,action)
 
     @duel.command(name="accept",description="Accept a challenge")
@@ -50,6 +58,12 @@ class RPSDuel(commands.Cog):
             row=await self.find(c,interaction,parse_id(match_id))
             if interaction.user.id!=row["opponent"]:
                 raise EconomyError("Only the challenged player can accept.")
+            if row["accepted"]:
+                raise EconomyError("Already accepted.")
+            db=self.bot.get_cog("Economy").db
+            if row["wager"]:
+                for uid in sorted((row["challenger"],row["opponent"])):
+                    await db.change(c,row["guild_id"],uid,f"rps:{row['id']}:stake:{uid}","rps:stake",-row["wager"])
             await c.execute("UPDATE rc_rps_duels SET accepted=true WHERE id=$1",row["id"])
             return "Accepted. Both players can submit a private move."
         await self.run(interaction,action)
@@ -60,6 +74,10 @@ class RPSDuel(commands.Cog):
             row=await self.find(c,interaction,parse_id(match_id))
             if row["first_move"] or row["second_move"]:
                 raise EconomyError("Moves already submitted.")
+            if row["accepted"] and row["wager"]:
+                db=self.bot.get_cog("Economy").db
+                for uid in sorted((row["challenger"],row["opponent"])):
+                    await db.change(c,row["guild_id"],uid,f"rps:{row['id']}:refund:{uid}","rps:result",row["wager"])
             await c.execute("DELETE FROM rc_rps_duels WHERE id=$1",row["id"])
             return "Challenge cancelled."
         await self.run(interaction,action)
@@ -78,6 +96,17 @@ class RPSDuel(commands.Cog):
                 await c.execute("UPDATE rc_rps_duels SET first_move=$2 WHERE id=$1",row["id"],choice.value)
             else:
                 await c.execute("UPDATE rc_rps_duels SET second_move=$2 WHERE id=$1",row["id"],choice.value)
+            a=choice.value if first else row["first_move"]
+            b=row["second_move"] if first else choice.value
+            if a and b:
+                moves=("rock","paper","scissors")
+                diff=(moves.index(a)-moves.index(b))%3
+                db=self.bot.get_cog("Economy").db
+                if row["wager"]:
+                    payouts={row["challenger"]:row["wager"]*(1 if diff==0 else 2 if diff==1 else 0),row["opponent"]:row["wager"]*(1 if diff==0 else 2 if diff==2 else 0)}
+                    for uid in sorted(payouts):
+                        await db.change(c,row["guild_id"],uid,f"rps:{row['id']}:result:{uid}","rps:result",payouts[uid])
+                await c.execute("UPDATE rc_rps_duels SET settled=true,expires=now()+interval '1 day' WHERE id=$1",row["id"])
             return "Move locked. Use /rpsduel result to check the outcome."
         await self.run(interaction,action)
 
