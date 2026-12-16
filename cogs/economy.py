@@ -3,7 +3,8 @@ import discord
 from discord.ext import commands
 from discord import app_commands
 from utils.database import Database, EconomyError
-from utils.embeds import create_embed, error
+from utils.embeds import section_helpers
+create_embed, success, error, info = section_helpers("Economy")
 
 class Economy(commands.Cog):
     def __init__(self, bot):
