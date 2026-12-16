@@ -10,7 +10,7 @@ class EconomyExtras(commands.Cog):
 
     async def valuations(self,c,g):
         from cogs.businesses import CATALOG
-        from cogs.shop import ITEMS
+        from cogs.shop import ITEMS, COLLECTIBLES
         from cogs.stocks import prices
         await c.execute("SELECT pg_advisory_xact_lock(748291032)")
         await c.execute("SELECT pg_advisory_xact_lock(748291033)")
@@ -30,6 +30,10 @@ class EconomyExtras(commands.Cog):
             for r in await c.fetch("SELECT user_id,item,quantity FROM rc_inventory WHERE guild_id=$1",g):
                 if r["user_id"] in values and r["item"] in ITEMS:
                     values[r["user_id"]]["Inventory"]+=r["quantity"]*(ITEMS[r["item"]]//2)
+        if await c.fetchval("SELECT to_regclass('rc_collectibles') IS NOT NULL"):
+            for r in await c.fetch("SELECT owner_id,item,count(*) AS quantity FROM rc_collectibles WHERE guild_id=$1 AND owner_id IS NOT NULL GROUP BY owner_id,item",g):
+                if r["owner_id"] in values and r["item"] in COLLECTIBLES:
+                    values[r["owner_id"]]["Inventory"]+=r["quantity"]*(COLLECTIBLES[r["item"]][0]//2)
         if await c.fetchval("SELECT to_regclass('rc_shares') IS NOT NULL"):
             e=await c.fetchval("SELECT floor(extract(epoch FROM now())/3600)::bigint")
             q=await prices(c,e)
@@ -154,3 +158,4 @@ class EconomyExtras(commands.Cog):
 
 async def setup(bot):
     await bot.add_cog(EconomyExtras(bot))
+
