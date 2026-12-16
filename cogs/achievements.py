@@ -1,4 +1,5 @@
 import discord
+from utils.embeds import branded_embed
 from discord import app_commands
 from discord.ext import commands
 from utils.progression import BADGES, refresh
@@ -24,7 +25,7 @@ class Achievements(commands.Cog):
             state=f"🏆 Unlocked <t:{int(owned[key].timestamp())}:D>" if key in owned else f"🔒 {min(values[key],target):,}/{target:,}"
             lines.append(f"**{key.title()}** — {description}\n{state}")
         body=f"**{len(owned)}/{len(BADGES)} unlocked**\n\n"+"\n\n".join(lines)
-        await interaction.followup.send(embed=discord.Embed(title="⭐ Rockstar Achievements",description=body,color=0xFFD700),ephemeral=True)
+        await interaction.followup.send(embed=branded_embed(section="Economy", title="⭐ Rockstar Achievements",description=body,color=0xFFD700),ephemeral=True)
 
     @app_commands.command(description="Equip an unlocked achievement as your economy profile title")
     @app_commands.guild_only()
