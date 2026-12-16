@@ -1,0 +1,47 @@
+import os
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock,patch
+import config
+import discord
+from utils.permissions import can_target
+from cogs import welcome
+
+class ModerationRuntimeTests(unittest.IsolatedAsyncioTestCase):
+    def test_owner_and_role_hierarchy(self):
+        guild=SimpleNamespace(owner_id=1,me=SimpleNamespace(top_role=100))
+        moderator=SimpleNamespace(id=10,top_role=50,guild=guild)
+        target=lambda uid,rank:SimpleNamespace(id=uid,top_role=rank,guild=guild)
+        self.assertFalse(can_target(moderator,target(config.OWNER_ID,1))[0])
+        self.assertFalse(can_target(moderator,target(1,1))[0])
+        self.assertFalse(can_target(moderator,target(10,1))[0])
+        self.assertFalse(can_target(moderator,target(20,50))[0])
+        self.assertTrue(can_target(moderator,target(20,49))[0])
+        moderator.top_role=200
+        self.assertFalse(can_target(moderator,target(20,100))[0])
+
+    def test_configurable_welcome_channel_default_and_invalid(self):
+        with patch.dict(os.environ,{},clear=True):
+            self.assertEqual(config.channel_id("ROCKSTAR_JOIN_CHANNEL_ID",123),123)
+        with patch.dict(os.environ,{"ROCKSTAR_JOIN_CHANNEL_ID":"456"}):
+            self.assertEqual(config.channel_id("ROCKSTAR_JOIN_CHANNEL_ID",123),456)
+        with patch.dict(os.environ,{"ROCKSTAR_JOIN_CHANNEL_ID":"invalid"}):
+            with self.assertRaisesRegex(RuntimeError,"ROCKSTAR_JOIN_CHANNEL_ID"):
+                config.channel_id("ROCKSTAR_JOIN_CHANNEL_ID",123)
+
+    async def test_welcome_and_leave_embed_only_matching_guild(self):
+        guild=SimpleNamespace(id=1,name="Test guild",member_count=10)
+        channel=SimpleNamespace(guild=guild,send=AsyncMock())
+        cog=welcome.Welcome(SimpleNamespace(get_channel=lambda _:channel))
+        member=SimpleNamespace(mention="<@22>",guild=guild,display_avatar=SimpleNamespace(url="https://example.invalid/avatar.png"))
+        await cog.on_member_join(member)
+        await cog.on_member_remove(member)
+        self.assertEqual(channel.send.await_count,2)
+        embeds=[call.kwargs["embed"] for call in channel.send.await_args_list]
+        self.assertEqual([embed.title for embed in embeds],[config.JOIN_TITLE,config.LEAVE_TITLE])
+        self.assertIn("<@22>",embeds[0].description)
+        self.assertEqual(embeds[0].image.url,config.JOIN_GIF)
+        member.guild=SimpleNamespace(id=2)
+        await cog.on_member_join(member)
+        await cog.on_member_remove(member)
+        self.assertEqual(channel.send.await_count,2)
