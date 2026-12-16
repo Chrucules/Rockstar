@@ -44,7 +44,7 @@ class RPSDuel(commands.Cog):
         for row in expired:
             if row["accepted"] and row["wager"]:
                 for uid in sorted((row["challenger"],row["opponent"])):
-                    await economy.db.payout(c,row["guild_id"],uid,f"rps:{row['id']}:refund:{uid}","rps:result",row["wager"])
+                    await economy.db.payout(c,row["guild_id"],uid,f"rps:{row['id']}:refund:{uid}","rps:refund",row["wager"])
             await c.execute("DELETE FROM rc_rps_duels WHERE id=$1",row["id"])
         await c.execute("DELETE FROM rc_rps_duels WHERE expires<=now() AND settled")
 
@@ -102,7 +102,7 @@ class RPSDuel(commands.Cog):
             if row["accepted"] and row["wager"]:
                 db=self.bot.get_cog("Economy").db
                 for uid in sorted((row["challenger"],row["opponent"])):
-                    await db.payout(c,row["guild_id"],uid,f"rps:{row['id']}:refund:{uid}","rps:result",row["wager"])
+                    await db.payout(c,row["guild_id"],uid,f"rps:{row['id']}:refund:{uid}","rps:refund",row["wager"])
             await c.execute("DELETE FROM rc_rps_duels WHERE id=$1",row["id"])
             return "Challenge cancelled."
         await self.run(interaction,action)
@@ -155,3 +155,4 @@ def parse_id(value):
 
 async def setup(bot):
     await bot.add_cog(RPSDuel(bot))
+
