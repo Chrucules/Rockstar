@@ -2,13 +2,60 @@ import discord
 import json
 from utils.poker import shuffled_deck, best_hand, distribute_pots
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
+import logging
 from utils.database import EconomyError
 
 class Poker(commands.Cog):
     poker=app_commands.Group(name="poker",description="Texas Hold'em tables",guild_only=True)
     def __init__(self,bot):
         self.bot=bot
+
+    async def schema(self,c):
+        await c.execute("SELECT pg_advisory_xact_lock(748291039)")
+        await c.execute("""CREATE TABLE IF NOT EXISTS rc_poker_tables (
+            id BIGINT PRIMARY KEY,guild_id BIGINT NOT NULL,host BIGINT NOT NULL,
+            buyin BIGINT NOT NULL CHECK(buyin>0),status TEXT NOT NULL DEFAULT 'waiting');
+            CREATE TABLE IF NOT EXISTS rc_poker_seats (
+            table_id BIGINT REFERENCES rc_poker_tables(id) ON DELETE CASCADE,
+            guild_id BIGINT NOT NULL,user_id BIGINT NOT NULL,
+            stack BIGINT NOT NULL CHECK(stack>=0),PRIMARY KEY(table_id,user_id),
+            UNIQUE(guild_id,user_id))""")
+        await c.execute("ALTER TABLE rc_poker_tables ADD COLUMN IF NOT EXISTS hand TEXT")
+
+        await c.execute("ALTER TABLE rc_poker_tables ADD COLUMN IF NOT EXISTS expires TIMESTAMPTZ NOT NULL DEFAULT now()+interval '15 minutes'")
+
+    async def cog_load(self):
+        self.expire_tables.start()
+
+    async def cog_unload(self):
+        self.expire_tables.cancel()
+
+    @tasks.loop(seconds=15)
+    async def expire_tables(self):
+        economy=self.bot.get_cog("Economy")
+        if economy is None or economy.db.pool is None:
+            return
+        db=economy.db
+        try:
+            async with db.pool.acquire() as c,c.transaction():
+                await self.schema(c)
+                rows=await c.fetch("SELECT * FROM rc_poker_tables WHERE expires<=now() ORDER BY id LIMIT 20 FOR UPDATE")
+                for row in rows:
+                    if row["status"]=="waiting":
+                        seats=await c.fetch("SELECT user_id,stack FROM rc_poker_seats WHERE table_id=$1 ORDER BY user_id",row["id"])
+                        for seat in seats:
+                            await db.payout(c,row["guild_id"],seat["user_id"],f"poker:{row['id']}:expiry:{seat['user_id']}","poker:refund",seat["stack"])
+                        await c.execute("DELETE FROM rc_poker_tables WHERE id=$1",row["id"])
+                    elif row["status"]=="active":
+                        state=json.loads(row["hand"])
+                        await self.advance(db,c,row["guild_id"],row,state,state["players"][state["turn"]],"fold",0)
+        except Exception:
+            logging.getLogger(__name__).exception("Poker expiration failed")
+
+    @expire_tables.before_loop
+    async def before_expire(self):
+        await self.bot.wait_until_ready()
 
     async def run(self,i,action):
         await i.response.defer(ephemeral=True)
@@ -19,16 +66,7 @@ class Poker(commands.Cog):
         db=economy.db
         try:
             async with db.pool.acquire() as c,c.transaction():
-                await c.execute("SELECT pg_advisory_xact_lock(748291039)")
-                await c.execute("""CREATE TABLE IF NOT EXISTS rc_poker_tables (
-                    id BIGINT PRIMARY KEY,guild_id BIGINT NOT NULL,host BIGINT NOT NULL,
-                    buyin BIGINT NOT NULL CHECK(buyin>0),status TEXT NOT NULL DEFAULT 'waiting');
-                    CREATE TABLE IF NOT EXISTS rc_poker_seats (
-                    table_id BIGINT REFERENCES rc_poker_tables(id) ON DELETE CASCADE,
-                    guild_id BIGINT NOT NULL,user_id BIGINT NOT NULL,
-                    stack BIGINT NOT NULL CHECK(stack>=0),PRIMARY KEY(table_id,user_id),
-                    UNIQUE(guild_id,user_id))""")
-                await c.execute("ALTER TABLE rc_poker_tables ADD COLUMN IF NOT EXISTS hand TEXT")
+                await self.schema(c)
                 body=await action(db,c,i.guild_id,i.user.id)
         except EconomyError as exc:
             body=str(exc)
@@ -108,7 +146,7 @@ class Poker(commands.Cog):
                 bets[p]=min(stacks[p],amount)
                 stacks[p]-=bets[p]
             state={"players":players,"hole":hole,"deck":cards,"community":[],"dealer":dealer,"turn":(big+1)%len(players),"street":"preflop","bets":bets,"contributions":dict(bets),"stacks":stacks,"folded":[],"blind":blind,"acted":[]}
-            await c.execute("UPDATE rc_poker_tables SET status='active',hand=$2 WHERE id=$1",table["id"],json.dumps(state))
+            await c.execute("UPDATE rc_poker_tables SET status='active',hand=$2,expires=now()+interval '90 seconds' WHERE id=$1",table["id"],json.dumps(state))
             return f"Hand dealt. Blinds: {blind//2}/{blind} RC. Use /poker cards to view your private cards."
         await self.run(interaction,action)
 
@@ -154,64 +192,65 @@ class Poker(commands.Cog):
     async def act(self,interaction:discord.Interaction,move:app_commands.Choice[str],amount:app_commands.Range[int,0,6000000]=0):
         async def action(db,c,g,u):
             row,s=await self.active_hand(c,g,u)
-            p=str(u)
-            if s["players"][s["turn"]]!=p:
-                raise EconomyError("Not your turn.")
-            highest=max(s["bets"].values())
-            due=highest-s["bets"][p]
-            stack=s["stacks"][p]
-            m=move.value
-            paid=0
-            if m=="fold":
-                s["folded"].append(p)
-            elif m=="check":
-                if due:
-                    raise EconomyError("You must call or fold.")
-            elif m=="call":
-                paid=min(stack,due)
-            elif m in ("raise","all-in"):
-                paid=stack if m=="all-in" else amount
-                if paid>stack or paid<=0:
-                    raise EconomyError("Invalid amount.")
-                if paid>due and paid-due<s["blind"]:
-                    raise EconomyError("Raise must be at least one big blind above the call.")
-                if m=="raise" and paid<=due:
-                    raise EconomyError("Raise must exceed the call.")
-                if paid>due:
-                    s["acted"]=[]
-            s["stacks"][p]-=paid
-            s["bets"][p]+=paid
-            s["contributions"][p]+=paid
-            if p not in s["acted"]:
-                s["acted"].append(p)
-            while True:
-                live=[x for x in s["players"] if x not in s["folded"]]
-                if len(live)==1:
-                    return await self.settle_hand(db,c,g,row,s)
-                able=[x for x in live if s["stacks"][x]>0]
-                highest=max(s["bets"].values())
-                pending=[x for x in able if s["bets"][x]<highest or x not in s["acted"]]
-                if len(able)<=1 and all(s["bets"][x]>=highest for x in able):
-                    pending=[]
-                if pending:
-                    for step in range(1,len(s["players"])+1):
-                        idx=(s["turn"]+step)%len(s["players"])
-                        if s["players"][idx] in pending:
-                            s["turn"]=idx
-                            break
-                    break
-                if s["street"]=="river":
-                    return await self.settle_hand(db,c,g,row,s)
-                s["deck"].pop()
-                count=3 if s["street"]=="preflop" else 1
-                s["community"].extend(s["deck"].pop() for _ in range(count))
-                s["street"]={"preflop":"flop","flop":"turn","turn":"river"}[s["street"]]
-                s["bets"]={x:0 for x in s["players"]}
-                s["acted"]=[]
-                s["turn"]=s["dealer"]
-            await c.execute("UPDATE rc_poker_tables SET hand=$2 WHERE id=$1",row["id"],json.dumps(s))
-            return f"{s['street']} | Pot: {sum(s['contributions'].values()):,} RC | Next: <@{s['players'][s['turn']]}>"
+            return await self.advance(db,c,g,row,s,str(u),move.value,amount)
         await self.run(interaction,action)
+
+    async def advance(self,db,c,g,row,s,p,m,amount):
+        if s["players"][s["turn"]]!=p:
+            raise EconomyError("Not your turn.")
+        highest=max(s["bets"].values())
+        due=highest-s["bets"][p]
+        stack=s["stacks"][p]
+        paid=0
+        if m=="fold":
+            s["folded"].append(p)
+        elif m=="check":
+            if due:
+                raise EconomyError("You must call or fold.")
+        elif m=="call":
+            paid=min(stack,due)
+        elif m in ("raise","all-in"):
+            paid=stack if m=="all-in" else amount
+            if paid>stack or paid<=0:
+                raise EconomyError("Invalid amount.")
+            if paid>due and paid-due<s["blind"]:
+                raise EconomyError("Raise must be at least one big blind above the call.")
+            if m=="raise" and paid<=due:
+                raise EconomyError("Raise must exceed the call.")
+            if paid>due:
+                s["acted"]=[]
+        s["stacks"][p]-=paid
+        s["bets"][p]+=paid
+        s["contributions"][p]+=paid
+        if p not in s["acted"]:
+            s["acted"].append(p)
+        while True:
+            live=[x for x in s["players"] if x not in s["folded"]]
+            if len(live)==1:
+                return await self.settle_hand(db,c,g,row,s)
+            able=[x for x in live if s["stacks"][x]>0]
+            highest=max(s["bets"].values())
+            pending=[x for x in able if s["bets"][x]<highest or x not in s["acted"]]
+            if len(able)<=1 and all(s["bets"][x]>=highest for x in able):
+                pending=[]
+            if pending:
+                for step in range(1,len(s["players"])+1):
+                    idx=(s["turn"]+step)%len(s["players"])
+                    if s["players"][idx] in pending:
+                        s["turn"]=idx
+                        break
+                break
+            if s["street"]=="river":
+                return await self.settle_hand(db,c,g,row,s)
+            s["deck"].pop()
+            count=3 if s["street"]=="preflop" else 1
+            s["community"].extend(s["deck"].pop() for _ in range(count))
+            s["street"]={"preflop":"flop","flop":"turn","turn":"river"}[s["street"]]
+            s["bets"]={x:0 for x in s["players"]}
+            s["acted"]=[]
+            s["turn"]=s["dealer"]
+        await c.execute("UPDATE rc_poker_tables SET hand=$2,expires=now()+interval '90 seconds' WHERE id=$1",row["id"],json.dumps(s))
+        return f"{s['street']} | Pot: {sum(s['contributions'].values()):,} RC | Next: <@{s['players'][s['turn']]}>"
 
 def card_name(card):
     return ("2","3","4","5","6","7","8","9","10","J","Q","K","A")[card%13]+("♠","♥","♦","♣")[card//13]
