@@ -196,3 +196,178 @@ class FoundationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(bot.tree.get_commands()),89)
                 bot.tree.sync.assert_awaited_once()
                 self.assertEqual((await bot.get_cog("Economy").db.balance(1,999))["wallet"],1000)
+
+    async def test_safety_snapshot_survives_restart_and_stale_sqlite_is_not_reimported(self):
+        import aiosqlite
+        from utils.safety_store import SafetyStore
+        with TemporaryDirectory() as temp:
+            path=Path(temp)/"legacy.db"
+            async with aiosqlite.connect(path) as legacy:
+                await legacy.executescript("""
+                    CREATE TABLE safety_state(guild_id INTEGER PRIMARY KEY, enabled INTEGER);
+                    CREATE TABLE safety_members(guild_id INTEGER, member_id INTEGER, role_ids TEXT);
+                    CREATE TABLE safety_channels(guild_id INTEGER, channel_id INTEGER, overwrites TEXT);
+                    INSERT INTO safety_state VALUES(1,1),(2,0);
+                    INSERT INTO safety_members VALUES(1,10,'[123]');
+                    INSERT INTO safety_channels VALUES(1,11,'[]');
+                """)
+                await legacy.commit()
+            original=path.read_bytes()
+            store=SafetyStore(self.db.pool)
+            await store.initialize(path)
+            saved=await store.read(1)
+            self.assertEqual(saved[1:], ([[10,"[123]"]],[[11,"[]"]]))
+            self.assertFalse(await store.enabled(2))
+            self.assertIsNone(await store.save(1,[],[]))
+            self.assertFalse(await store.clear(1,"wrong-generation"))
+            restarted=SafetyStore(self.db.pool)
+            await restarted.initialize(path)
+            self.assertEqual(await restarted.read(1),saved)
+            self.assertTrue(await restarted.clear(1,saved[0]))
+            await restarted.initialize(path)
+            self.assertFalse(await restarted.any_enabled())
+            self.assertEqual(path.read_bytes(),original)
+
+    async def test_safety_restoration_retains_backup_when_hierarchy_blocks_role(self):
+        from cogs.owner import Owner
+        from utils.safety_store import SafetyStore
+        from unittest.mock import MagicMock
+        import discord
+        import config
+        role=MagicMock(id=123,managed=False)
+        role.__lt__.return_value=False
+        member=SimpleNamespace(id=10,roles=[],add_roles=AsyncMock())
+        guild=SimpleNamespace(
+            id=1,owner_id=11,me=SimpleNamespace(top_role=object()),
+            get_member=lambda _:member,get_role=lambda _:role,
+            get_channel=lambda _:None,
+        )
+        owner=Owner(SimpleNamespace(user=SimpleNamespace(id=12)))
+        owner.safety_store=SafetyStore(self.db.pool)
+        with TemporaryDirectory() as temp,patch.object(config,"SAFETY_MODE",True):
+            await owner.safety_store.initialize(Path(temp)/"absent.db")
+            generation=await owner.safety_store.save(1,[(10,"[123]")],[])
+            self.assertTrue(generation)
+            worked,_=await owner.disable_safety(guild)
+            self.assertFalse(worked)
+            self.assertTrue(await owner.safety_store.enabled(1))
+            member.add_roles.assert_not_awaited()
+            role.__lt__.return_value=True
+            worked,_=await owner.disable_safety(guild)
+            self.assertTrue(worked)
+            member.add_roles.assert_awaited_once_with(role,reason="Rockstar safety mode disabled")
+            self.assertFalse(await owner.safety_store.enabled(1))
+
+    async def test_safety_snapshot_saved_before_discord_changes(self):
+        from cogs.owner import Owner
+        from utils.safety_store import SafetyStore
+        from unittest.mock import MagicMock
+        import config
+        role=MagicMock(id=123,managed=False)
+        role.__lt__.return_value=True
+        default=SimpleNamespace(id=1)
+        member=SimpleNamespace(id=10,roles=[role],remove_roles=AsyncMock())
+        guild=SimpleNamespace(id=1,owner_id=11,members=[member],channels=[],
+            default_role=default,me=SimpleNamespace(top_role=object()))
+        owner=Owner(SimpleNamespace(user=SimpleNamespace(id=12)))
+        owner.safety_store=SafetyStore(self.db.pool)
+        async def check_saved(*args,**kwargs):
+            self.assertTrue(await owner.safety_store.enabled(1))
+            self.assertEqual((await owner.safety_store.read(1))[1],[[10,"[123]"]])
+        member.remove_roles.side_effect=check_saved
+        with TemporaryDirectory() as temp,patch.object(config,"SAFETY_MODE",False):
+            await owner.safety_store.initialize(Path(temp)/"absent.db")
+            worked,_=await owner.enable_safety(guild)
+            self.assertTrue(worked)
+            self.assertTrue(config.SAFETY_MODE)
+            member.remove_roles.assert_awaited_once()
+            self.assertFalse((await owner.enable_safety(guild))[0])
+
+    async def test_rps_duel_moves_settle_once_and_expiry_refunds(self):
+        from cogs.rps_duel import RPSDuel
+        from discord import app_commands
+        cog=RPSDuel(self.bot)
+        other=SimpleNamespace(id=20,bot=False,display_name="opponent")
+        match=self.interaction(10)
+        await cog.challenge.callback(cog,match,other,100)
+        await asyncio.gather(*(cog.accept.callback(cog,self.interaction(20),str(match.id)) for _ in range(2)))
+        self.assertEqual((await self.db.balance(1,10))["wallet"],900)
+        self.assertEqual((await self.db.balance(1,20))["wallet"],900)
+        paper=app_commands.Choice(name="paper",value="paper")
+        rock=app_commands.Choice(name="rock",value="rock")
+        await asyncio.gather(cog.move.callback(cog,self.interaction(10),str(match.id),paper),
+                             cog.move.callback(cog,self.interaction(20),str(match.id),rock))
+        await cog.move.callback(cog,self.interaction(20),str(match.id),paper)
+        self.assertEqual((await self.db.balance(1,10))["wallet"],1100)
+        self.assertEqual((await self.db.balance(1,20))["wallet"],900)
+        expiring=self.interaction(10)
+        await cog.challenge.callback(cog,expiring,other,200)
+        await cog.accept.callback(cog,self.interaction(20),str(expiring.id))
+        async with self.db.pool.acquire() as c:
+            await c.execute("UPDATE rc_rps_duels SET expires=now()-interval '1 second' WHERE id=$1",expiring.id)
+        await cog.move.callback(cog,self.interaction(10),str(expiring.id),rock)
+        self.assertEqual((await self.db.balance(1,10))["wallet"],1100)
+        self.assertEqual((await self.db.balance(1,20))["wallet"],900)
+
+    async def test_coinflip_duel_atomic_both_accounts_and_duplicate_accept(self):
+        from cogs.coinflip_duel import CoinflipDuel
+        cog=CoinflipDuel(self.bot)
+        opponent=SimpleNamespace(id=20,bot=False,mention="<@20>")
+        first=self.interaction(10)
+        await cog.challenge.callback(cog,first,opponent,100)
+        with patch("cogs.coinflip_duel.secrets.choice",return_value=20):
+            await asyncio.gather(*(cog.accept.callback(cog,self.interaction(20),str(first.id)) for _ in range(3)))
+        self.assertEqual((await self.db.balance(1,10))["wallet"],900)
+        self.assertEqual((await self.db.balance(1,20))["wallet"],1100)
+        insufficient=self.interaction(10)
+        await cog.challenge.callback(cog,insufficient,opponent,1000)
+        await cog.accept.callback(cog,self.interaction(20),str(insufficient.id))
+        self.assertEqual((await self.db.balance(1,20))["wallet"],1100)
+        async with self.db.pool.acquire() as c:
+            self.assertEqual(await c.fetchval("SELECT status FROM rc_coinflip_duels WHERE id=$1",insufficient.id),"pending")
+            await c.execute("UPDATE rc_coinflip_duels SET expires=now()-interval '1 second' WHERE id=$1",insufficient.id)
+        await cog.accept.callback(cog,self.interaction(20),str(insufficient.id))
+        async with self.db.pool.acquire() as c:
+            self.assertEqual(await c.fetchval("SELECT status FROM rc_coinflip_duels WHERE id=$1",insufficient.id),"expired")
+
+    async def test_mines_stale_button_and_double_cashout(self):
+        from cogs.mines import Mines
+        cog=Mines(self.bot)
+        i=self.interaction(10)
+        await cog.start.callback(cog,i,100,1)
+        async with self.db.pool.acquire() as c:
+            await c.execute("UPDATE rc_mines SET bombs=ARRAY[25]")
+        await cog.reveal_tile(self.interaction(10),1,str(i.id),0)
+        await cog.reveal_tile(self.interaction(10),2,str(i.id),0)
+        async with self.db.pool.acquire() as c:
+            self.assertEqual(await c.fetchval("SELECT revealed FROM rc_mines"),[1])
+        expected=100*97*25//(100*24)
+        await asyncio.gather(*(cog.cashout_game(self.interaction(10),str(i.id),1) for _ in range(3)))
+        self.assertEqual((await self.db.balance(1,10))["wallet"],900+expected)
+        async with self.db.pool.acquire() as c:
+            self.assertEqual(await c.fetchval("SELECT amount FROM rc_payout_totals WHERE operation_id=$1",str(i.id)+":result"),expected)
+            self.assertFalse(await c.fetchval("SELECT 1 FROM rc_mines"))
+
+    async def test_instant_game_replayed_interactions_do_not_award_twice(self):
+        from cogs.casino import Casino
+        from discord import app_commands
+        cog=Casino(self.bot)
+        i=self.interaction(10)
+        with patch("cogs.casino.secrets.choice",return_value="heads"):
+            await asyncio.gather(*(cog.coinflip.callback(cog,i,100,app_commands.Choice(name="heads",value="heads")) for _ in range(3)))
+        self.assertEqual((await self.db.balance(1,10))["wallet"],1100)
+        j=self.interaction(10)
+        with patch("cogs.casino.secrets.randbelow",return_value=2):
+            await cog.dice.callback(cog,j,100,3)
+            await cog.dice.callback(cog,j,100,3)
+        self.assertEqual((await self.db.balance(1,10))["wallet"],1600)
+        k=self.interaction(10)
+        with patch("cogs.casino.secrets.randbelow",return_value=0):
+            await cog.slots.callback(cog,k,100)
+            await cog.slots.callback(cog,k,100)
+        self.assertEqual((await self.db.balance(1,10))["wallet"],1800)
+        m=self.interaction(10)
+        with patch("cogs.casino.secrets.randbelow",return_value=0):
+            await cog.rps.callback(cog,m,app_commands.Choice(name="paper",value="paper"),100)
+            await cog.rps.callback(cog,m,app_commands.Choice(name="paper",value="paper"),100)
+        self.assertEqual((await self.db.balance(1,10))["wallet"],1900)
