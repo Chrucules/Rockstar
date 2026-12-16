@@ -57,3 +57,26 @@ def info(message):
         "Information",
         f"ℹ️ {message}"
     )
+
+
+def branded_embed(*args, section, **kwargs):
+    """Consistent gold branding for feature-specific embeds."""
+    kwargs.pop("colour", None)
+    kwargs["color"] = EMBED_COLOR
+    embed = discord.Embed(*args, **kwargs)
+    embed.set_footer(text=f"⭐ Rockstar {section}\\n{FOOTER_TEXT}".replace("\\n", "\n"))
+    return embed
+
+
+def section_helpers(section):
+    def create(title, description, color=EMBED_COLOR, gif=None):
+        embed = create_embed(title, description, color=EMBED_COLOR, gif=gif)
+        embed.set_footer(text=f"⭐ Rockstar {section}\n{FOOTER_TEXT}")
+        return embed
+    def ok(message):
+        return create("Success", f"✅ {message}")
+    def fail(message):
+        return create("Error", f"❌ {message}")
+    def information(message):
+        return create("Information", f"ℹ️ {message}")
+    return create, ok, fail, information
