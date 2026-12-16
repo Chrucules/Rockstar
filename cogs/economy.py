@@ -65,8 +65,11 @@ class Economy(commands.Cog):
         async def action():
             if member.bot:
                 raise EconomyError("Bots cannot receive credits.")
-            await self.db.pay(interaction.guild_id, interaction.user.id, member.id, str(interaction.id), amount)
-            return f"Transferred **{amount:,} RC** to {member.mention}."
+            overflow=await self.db.pay(interaction.guild_id, interaction.user.id, member.id, str(interaction.id), amount)
+            result=f"Transferred **{amount:,} RC** to {member.mention}."
+            if overflow:
+                result+=f" {overflow:,} RC reserved for the recipient because their wallet is full."
+            return result
         await self.reply(interaction, action)
 
     async def reward(self, interaction, kind, amount, seconds):
