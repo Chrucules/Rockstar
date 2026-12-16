@@ -2,7 +2,8 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from utils.database import EconomyError
-from utils.embeds import create_embed, error
+from utils.embeds import section_helpers
+create_embed, success, error, info = section_helpers("Economy")
 from utils.casino_stats import settled_stats,recent_outcomes,credit_flows,summary,game_case,display_game
 
 class EconomyExtras(commands.Cog):
