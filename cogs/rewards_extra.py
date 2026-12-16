@@ -1,6 +1,7 @@
 import secrets
 from datetime import timedelta, datetime, timezone
 import discord
+from utils.embeds import branded_embed
 from discord import app_commands
 from discord.ext import commands
 from utils.database import EconomyError
@@ -20,7 +21,7 @@ class RewardsExtra(commands.Cog):
             result = await action(economy.db)
         except EconomyError as exc:
             result = str(exc)
-        await interaction.followup.send(embed=discord.Embed(title="⭐ Rockstar Economy", description=result, color=0xFFD700), ephemeral=True)
+        await interaction.followup.send(embed=branded_embed(section="Economy", title="⭐ Rockstar Economy", description=result, color=0xFFD700), ephemeral=True)
 
     @app_commands.command(description="Attempt a fictional risky mission")
     @app_commands.guild_only()
