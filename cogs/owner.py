@@ -1,14 +1,13 @@
 import json
 import os
 import asyncio
-from pathlib import Path
 
-import aiosqlite
 import discord
 from discord.ext import commands
 
 import config
 from utils.embeds import success, error
+from utils.safety_store import SafetyStore
 
 
 DATABASE_PATH = os.getenv("ROCKSTAR_SAFETY_DB_PATH","database/safety.db")
@@ -35,43 +34,10 @@ class Owner(commands.Cog):
 
 
     async def cog_load(self):
-        Path(self.db_path).parent.mkdir(parents=True,exist_ok=True)
-
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.execute("""
-                CREATE TABLE IF NOT EXISTS safety_state (
-                    guild_id INTEGER PRIMARY KEY,
-                    enabled INTEGER NOT NULL DEFAULT 0
-                )
-            """)
-
-            await db.execute("""
-                CREATE TABLE IF NOT EXISTS safety_members (
-                    guild_id INTEGER NOT NULL,
-                    member_id INTEGER NOT NULL,
-                    role_ids TEXT NOT NULL,
-                    PRIMARY KEY (guild_id, member_id)
-                )
-            """)
-
-            await db.execute("""
-                CREATE TABLE IF NOT EXISTS safety_channels (
-                    guild_id INTEGER NOT NULL,
-                    channel_id INTEGER NOT NULL,
-                    overwrites TEXT NOT NULL,
-                    PRIMARY KEY (guild_id, channel_id)
-                )
-            """)
-
-            await db.commit()
-
-            cursor = await db.execute(
-                "SELECT COUNT(*) FROM safety_state WHERE enabled = 1"
-            )
-            active_count = (await cursor.fetchone())[0]
-
-        config.SAFETY_MODE = active_count > 0
         economy=self.bot.get_cog("Economy")
+        self.safety_store=SafetyStore(economy.db.pool)
+        await self.safety_store.initialize(self.db_path)
+        config.SAFETY_MODE=await self.safety_store.any_enabled()
         async with economy.db.pool.acquire() as c,c.transaction():
             await c.execute("""CREATE TABLE IF NOT EXISTS rc_bot_switch (
                 singleton BOOLEAN PRIMARY KEY CHECK(singleton),enabled BOOLEAN NOT NULL)""")
@@ -99,7 +65,7 @@ class Owner(commands.Cog):
             allow, deny = overwrite.pair()
 
             saved.append({
-                "type": "role" if isinstance(target, discord.Role) else "member",
+                "type": "role" if isinstance(target, discord.Role) or getattr(target, "type", None) is discord.Role else "member",
                 "id": target.id,
                 "allow": allow.value,
                 "deny": deny.value
@@ -115,8 +81,9 @@ class Owner(commands.Cog):
             if item["type"] == "role":
                 target = guild.get_role(item["id"])
             else:
-                target = guild.get_member(item["id"])
+                target = guild.get_member(item["id"]) or discord.Object(id=item["id"], type=discord.Member)
 
+            # Deleted roles can no longer receive an overwrite.
             if target is None:
                 continue
 
@@ -132,19 +99,7 @@ class Owner(commands.Cog):
 
 
     async def safety_is_enabled(self, guild_id):
-        async with aiosqlite.connect(self.db_path) as db:
-            cursor = await db.execute(
-                """
-                SELECT enabled
-                FROM safety_state
-                WHERE guild_id = ?
-                """,
-                (guild_id,)
-            )
-
-            row = await cursor.fetchone()
-
-        return bool(row and row[0])
+        return await self.safety_store.enabled(guild_id)
 
 
     async def enable_safety(self, guild):
@@ -154,67 +109,18 @@ class Owner(commands.Cog):
         role_failures = []
         channel_failures = []
 
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.execute(
-                "DELETE FROM safety_members WHERE guild_id = ?",
-                (guild.id,)
-            )
+        # Commit the complete original state before issuing any Discord edits.
+        saved_members = [
+            (member.id, json.dumps([role.id for role in member.roles if role != guild.default_role]))
+            for member in guild.members if not self.is_exempt(member, guild)
+        ]
+        saved_channels = [
+            (channel.id, self.serialize_overwrites(channel)) for channel in guild.channels
+        ]
+        if not await self.safety_store.save(guild.id, saved_members, saved_channels):
+            return False, "Safety mode is already enabled."
 
-            await db.execute(
-                "DELETE FROM safety_channels WHERE guild_id = ?",
-                (guild.id,)
-            )
-
-            # Save member roles
-            for member in guild.members:
-                if self.is_exempt(member, guild):
-                    continue
-
-                role_ids = [
-                    role.id
-                    for role in member.roles
-                    if role != guild.default_role
-                ]
-
-                await db.execute(
-                    """
-                    INSERT OR REPLACE INTO safety_members
-                    (guild_id, member_id, role_ids)
-                    VALUES (?, ?, ?)
-                    """,
-                    (
-                        guild.id,
-                        member.id,
-                        json.dumps(role_ids)
-                    )
-                )
-
-            # Save exact channel permission overwrites
-            for channel in guild.channels:
-                await db.execute(
-                    """
-                    INSERT OR REPLACE INTO safety_channels
-                    (guild_id, channel_id, overwrites)
-                    VALUES (?, ?, ?)
-                    """,
-                    (
-                        guild.id,
-                        channel.id,
-                        self.serialize_overwrites(channel)
-                    )
-                )
-
-            await db.execute(
-                """
-                INSERT OR REPLACE INTO safety_state
-                (guild_id, enabled)
-                VALUES (?, 1)
-                """,
-                (guild.id,)
-            )
-
-            await db.commit()
-
+        config.SAFETY_MODE = True
         # Strip manageable roles
         bot_member = guild.me
 
@@ -301,8 +207,6 @@ class Owner(commands.Cog):
             except (discord.Forbidden, discord.HTTPException, TypeError):
                 channel_failures.append(channel.id)
 
-        config.SAFETY_MODE = True
-
         message = (
             "Safety mode enabled.\n"
             f"Role failures: `{len(role_failures)}`\n"
@@ -319,26 +223,10 @@ class Owner(commands.Cog):
         role_failures = []
         channel_failures = []
 
-        async with aiosqlite.connect(self.db_path) as db:
-            member_cursor = await db.execute(
-                """
-                SELECT member_id, role_ids
-                FROM safety_members
-                WHERE guild_id = ?
-                """,
-                (guild.id,)
-            )
-            saved_members = await member_cursor.fetchall()
-
-            channel_cursor = await db.execute(
-                """
-                SELECT channel_id, overwrites
-                FROM safety_channels
-                WHERE guild_id = ?
-                """,
-                (guild.id,)
-            )
-            saved_channels = await channel_cursor.fetchall()
+        backup = await self.safety_store.read(guild.id)
+        if backup is None:
+            return False, "Safety mode is not enabled."
+        generation, saved_members, saved_channels = backup
 
         bot_member = guild.me
 
@@ -346,20 +234,30 @@ class Owner(commands.Cog):
         for member_id, raw_role_ids in saved_members:
             member = guild.get_member(member_id)
 
-            if member is None or self.is_exempt(member, guild):
+            if member is None:
+                try:
+                    member = await guild.fetch_member(member_id)
+                except discord.NotFound:
+                    continue  # The member left the server.
+                except discord.HTTPException:
+                    role_failures.append(member_id)
+                    continue
+            if self.is_exempt(member, guild):
                 continue
 
             roles_to_restore = []
+            existing = {role.id for role in member.roles}
 
             for role_id in json.loads(raw_role_ids):
                 role = guild.get_role(role_id)
-
-                if (
-                    role is not None
-                    and not role.managed
-                    and role < bot_member.top_role
-                ):
+                if role is None or role.managed or role_id in existing:
+                    continue
+                if role < bot_member.top_role:
                     roles_to_restore.append(role)
+                else:
+                    # Do not discard the backup if hierarchy prevents restoration.
+                    if member_id not in role_failures:
+                        role_failures.append(member_id)
 
             if not roles_to_restore:
                 continue
@@ -370,7 +268,8 @@ class Owner(commands.Cog):
                     reason="Rockstar safety mode disabled"
                 )
             except (discord.Forbidden, discord.HTTPException):
-                role_failures.append(member.id)
+                if member.id not in role_failures:
+                    role_failures.append(member.id)
 
         # Restore exact channel overwrites
         for channel_id, raw_overwrites in saved_channels:
@@ -399,25 +298,9 @@ class Owner(commands.Cog):
                 channel_failures.append(channel.id)
 
         if not role_failures and not channel_failures:
-            async with aiosqlite.connect(self.db_path) as db:
-                await db.execute(
-                    "DELETE FROM safety_members WHERE guild_id = ?",
-                    (guild.id,)
-                )
-
-                await db.execute(
-                    "DELETE FROM safety_channels WHERE guild_id = ?",
-                    (guild.id,)
-                )
-
-                await db.execute(
-                    "DELETE FROM safety_state WHERE guild_id = ?",
-                    (guild.id,)
-                )
-
-                await db.commit()
-                cursor=await db.execute("SELECT COUNT(*) FROM safety_state WHERE enabled=1")
-                config.SAFETY_MODE=(await cursor.fetchone())[0]>0
+            if not await self.safety_store.clear(guild.id, generation):
+                return False, "The backup changed during restoration; please retry."
+            config.SAFETY_MODE=await self.safety_store.any_enabled()
 
             return True, "Safety mode disabled. Roles and channels restored."
 
