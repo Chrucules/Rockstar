@@ -1,4 +1,6 @@
 import discord
+import json
+from utils.poker import shuffled_deck
 from discord import app_commands
 from discord.ext import commands
 from utils.database import EconomyError
@@ -26,6 +28,7 @@ class Poker(commands.Cog):
                     guild_id BIGINT NOT NULL,user_id BIGINT NOT NULL,
                     stack BIGINT NOT NULL CHECK(stack>=0),PRIMARY KEY(table_id,user_id),
                     UNIQUE(guild_id,user_id))""")
+                await c.execute("ALTER TABLE rc_poker_tables ADD COLUMN IF NOT EXISTS hand TEXT")
                 body=await action(db,c,i.guild_id,i.user.id)
         except EconomyError as exc:
             body=str(exc)
@@ -81,6 +84,57 @@ class Poker(commands.Cog):
             rows=await c.fetch("SELECT t.id,t.buyin,count(s.user_id) AS seats FROM rc_poker_tables t JOIN rc_poker_seats s ON t.id=s.table_id WHERE t.guild_id=$1 AND t.status='waiting' GROUP BY t.id,t.buyin ORDER BY t.id LIMIT 15",g)
             return "\n".join(f"{r['id']} | {r['buyin']:,} RC | {r['seats']}/6" for r in rows) or "No waiting tables."
         await self.run(interaction,action)
+
+    @poker.command(name="start",description="Host only: deal a hand and post blinds")
+    async def start(self,interaction:discord.Interaction):
+        async def action(db,c,g,u):
+            table=await c.fetchrow("SELECT * FROM rc_poker_tables WHERE guild_id=$1 AND host=$2 AND status='waiting'",g,u)
+            if not table:
+                raise EconomyError("No waiting table you host.")
+            rows=await c.fetch("SELECT user_id,stack FROM rc_poker_seats WHERE table_id=$1 ORDER BY user_id",table["id"])
+            if len(rows)<2:
+                raise EconomyError("At least two players required.")
+            players=[str(r["user_id"]) for r in rows]
+            stacks={str(r["user_id"]):r["stack"] for r in rows}
+            cards=shuffled_deck()
+            hole={p:[cards.pop(),cards.pop()] for p in players}
+            dealer=players.index(str(u))
+            small=dealer if len(players)==2 else (dealer+1)%len(players)
+            big=(small+1)%len(players)
+            blind=max(2,table["buyin"]//50)
+            bets={p:0 for p in players}
+            for index,amount in ((small,blind//2),(big,blind)):
+                p=players[index]
+                bets[p]=min(stacks[p],amount)
+                stacks[p]-=bets[p]
+            state={"players":players,"hole":hole,"deck":cards,"community":[],"dealer":dealer,"turn":(big+1)%len(players),"street":"preflop","bets":bets,"contributions":dict(bets),"stacks":stacks,"folded":[],"blind":blind,"acted":[]}
+            await c.execute("UPDATE rc_poker_tables SET status='active',hand=$2 WHERE id=$1",table["id"],json.dumps(state))
+            return f"Hand dealt. Blinds: {blind//2}/{blind} RC. Use /poker cards to view your private cards."
+        await self.run(interaction,action)
+
+    async def active_hand(self,c,g,u):
+        row=await c.fetchrow("SELECT t.* FROM rc_poker_tables t JOIN rc_poker_seats s ON t.id=s.table_id WHERE s.guild_id=$1 AND s.user_id=$2 AND t.status='active'",g,u)
+        if not row:
+            raise EconomyError("No active hand.")
+        return row,json.loads(row["hand"])
+
+    @poker.command(name="cards",description="Privately view your hole cards")
+    async def cards(self,interaction:discord.Interaction):
+        async def action(db,c,g,u):
+            row,state=await self.active_hand(c,g,u)
+            return "Your cards: "+ " ".join(card_name(x) for x in state["hole"][str(u)])
+        await self.run(interaction,action)
+
+    @poker.command(name="board",description="View the current poker hand and turn")
+    async def board(self,interaction:discord.Interaction):
+        async def action(db,c,g,u):
+            row,state=await self.active_hand(c,g,u)
+            community=" ".join(card_name(x) for x in state["community"]) or "Not dealt yet"
+            return f"Street: {state['street']} | Board: {community} | Pot: {sum(state['contributions'].values()):,} RC | Turn: <@{state['players'][state['turn']]}>"
+        await self.run(interaction,action)
+
+def card_name(card):
+    return ("2","3","4","5","6","7","8","9","10","J","Q","K","A")[card%13]+("♠","♥","♦","♣")[card//13]
 
 async def setup(bot):
     await bot.add_cog(Poker(bot))
