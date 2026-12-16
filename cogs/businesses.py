@@ -2,6 +2,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from utils.database import EconomyError
+from utils.progression import record_assets
 
 CATALOG = {"lemonade": (5000,250), "foodtruck": (15000,650), "coffee": (25000,1000), "restaurant": (100000,3500), "dealership": (250000,8000), "hotel": (500000,15000), "mall": (1500000,35000), "corporation": (5000000,100000), "technology": (25000000,400000)}
 
@@ -45,6 +46,7 @@ class Businesses(commands.Cog):
             if row is None:
                 raise EconomyError("You already own this business.")
             await db.change(conn,g,u,str(interaction.id),"business:buy",-CATALOG[k][0])
+            await record_assets(conn,g,u,"tycoon")
             return f"Purchased **{k}** for {CATALOG[k][0]:,} RC."
         await self.run(interaction,action)
 
@@ -142,3 +144,4 @@ class Businesses(commands.Cog):
 
 async def setup(bot):
     await bot.add_cog(Businesses(bot))
+
