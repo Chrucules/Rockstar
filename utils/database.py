@@ -1,6 +1,7 @@
 """Transactional, guild-scoped fictional credit accounts."""
 import os
 import asyncpg
+from utils.progression import SCHEMA as PROGRESSION_SCHEMA, record_ledger_badges
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS rc_accounts (
@@ -35,7 +36,7 @@ CREATE TABLE IF NOT EXISTS rc_cooldowns (
  available_at TIMESTAMPTZ NOT NULL,
  PRIMARY KEY(guild_id,user_id,reward)
 );
-"""
+""" + PROGRESSION_SCHEMA
 
 class EconomyError(Exception):
     pass
@@ -103,6 +104,7 @@ class Database:
             raise EconomyError("Transaction already processed.")
         await conn.execute("UPDATE rc_accounts SET wallet=$3,bank=$4 WHERE guild_id=$1 AND user_id=$2",
                            guild,user,wallet,bank)
+        await record_ledger_badges(conn,guild,user,kind,wallet+bank)
         return wallet,bank
 
     async def payout(self,conn,guild,user,operation,kind,amount):
@@ -158,3 +160,4 @@ class Database:
             if ready is None:
                 raise EconomyError("Reward is on cooldown.")
             return await self.change(conn,guild,user,operation,kind,amount)
+
