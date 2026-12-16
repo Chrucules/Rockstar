@@ -64,13 +64,18 @@ class Stocks(commands.Cog):
             return f"{t}: {quotes[t,e]:,} RC per share. Previous hour: {quotes[t,e-1]:,} RC."
         await self.run(interaction,action)
 
-    async def trade(self,i,t,quantity,limit,buy):
+    async def trade(self,i,t,quantity,limit,buy,expected_epoch=None):
         async def action(db,c,g,u,e,quotes):
             p=quotes[t,e]
+            if expected_epoch is not None and expected_epoch!=e:
+                raise EconomyError("Quote expired. Request a new quote.")
             if (buy and p>limit) or (not buy and p<limit):
                 raise EconomyError(f"Price changed or limit not met. Current price: {p} RC.")
             await db.account(c,g,u)
             if buy:
+                held=await c.fetchval("SELECT quantity FROM rc_shares WHERE guild_id=$1 AND user_id=$2 AND ticker=$3",g,u,t) or 0
+                if held+quantity>1000000:
+                    raise EconomyError("Share holding limit exceeded.")
                 await db.change(c,g,u,str(i.id),"stock:buy",-p*quantity)
                 await c.execute("""INSERT INTO rc_shares(guild_id,user_id,ticker,quantity,cost_basis) VALUES($1,$2,$3,$4,$5)
                     ON CONFLICT(guild_id,user_id,ticker) DO UPDATE SET quantity=rc_shares.quantity+EXCLUDED.quantity,cost_basis=rc_shares.cost_basis+EXCLUDED.cost_basis""",g,u,t,quantity,p*quantity)
@@ -99,8 +104,38 @@ class Stocks(commands.Cog):
         async def action(db,c,g,u,e,quotes):
             rows=await c.fetch("SELECT ticker,quantity,cost_basis FROM rc_shares WHERE guild_id=$1 AND user_id=$2 AND quantity>0 ORDER BY ticker",g,u)
             total=sum(r["quantity"]*quotes[r["ticker"],e] for r in rows)
-            return "\n".join(f"{r['ticker']}: {r['quantity']:,} shares" for r in rows)+f"\nMarket value: {total:,} RC\nRecorded cost basis: {sum(r['cost_basis'] for r in rows):,} RC (legacy holdings may lack basis)"
+            return "\n".join(f"{r['ticker']}: {r['quantity']:,} shares" for r in rows)+f"\nMarket value: {total:,} RC\nRecorded cost basis: {sum(r['cost_basis'] for r in rows):,} RC (legacy holdings may lack basis)\nEstimated unrealized P/L: {total-sum(r['cost_basis'] for r in rows):+,} RC"
         await self.run(interaction,action)
+
+    @invest.command(name="quote",description="Request an exact-price trade confirmation")
+    @app_commands.choices(ticker=[app_commands.Choice(name=t,value=t) for t in STOCKS])
+    async def quote(self,interaction:discord.Interaction,ticker:app_commands.Choice[str],quantity:app_commands.Range[int,1,100000],buy:bool):
+        await interaction.response.defer(ephemeral=True)
+        economy=self.bot.get_cog("Economy")
+        if economy is None or economy.db.pool is None:
+            await interaction.followup.send("Economy unavailable.",ephemeral=True)
+            return
+        async with economy.db.pool.acquire() as c,c.transaction():
+            await c.execute("SELECT pg_advisory_xact_lock(748291034)")
+            e=await c.fetchval("SELECT floor(extract(epoch FROM now())/3600)::bigint")
+            q=await prices(c,e)
+        t=ticker.value
+        p=q[t,e]
+        view=discord.ui.View(timeout=60)
+        button=discord.ui.Button(label="Confirm trade",style=discord.ButtonStyle.success)
+        async def confirm(i):
+            if i.user.id!=interaction.user.id or i.guild_id!=interaction.guild_id:
+                await i.response.send_message("Not your quote.",ephemeral=True)
+                return
+            if button.disabled:
+                await i.response.send_message("Quote already used.",ephemeral=True)
+                return
+            button.disabled=True
+            view.stop()
+            await self.trade(i,t,quantity,p,buy,e)
+        button.callback=confirm
+        view.add_item(button)
+        await interaction.followup.send(f"{'Buy' if buy else 'Sell'} {quantity:,} {t} at {p:,} RC each. Total {p*quantity:,} RC. Confirm within 60 seconds and before the next hourly quote.",view=view,ephemeral=True)
 
     @invest.command(name="history",description="View recent stock transactions")
     async def history(self,interaction:discord.Interaction):
