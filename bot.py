@@ -1,6 +1,6 @@
 import discord
 from discord.ext import commands
-import os
+from pathlib import Path
 import logging
 import time
 from collections import deque
@@ -61,7 +61,7 @@ class Rockstar(commands.Bot):
 
     async def setup_hook(self):
 
-        filenames = sorted(f for f in os.listdir("./cogs") if f.endswith(".py") and f != "__init__.py")
+        filenames = sorted(p.name for p in (Path(__file__).resolve().parent / "cogs").glob("*.py") if p.name != "__init__.py")
         if "economy.py" in filenames:
             filenames.remove("economy.py")
             filenames.insert(0, "economy.py")
@@ -89,4 +89,6 @@ async def on_ready():
 
 
 if __name__=="__main__":
-    bot.run(TOKEN)
+    if not TOKEN or not TOKEN.strip():
+        raise RuntimeError("DISCORD_TOKEN is required; set it in the deployment environment.")
+    bot.run(TOKEN.strip())
