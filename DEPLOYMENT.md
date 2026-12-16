@@ -8,6 +8,9 @@
 - [ ] Create a separate PostgreSQL database/service for staging.
 - [ ] Set the staging bot's `DISCORD_TOKEN` and `DATABASE_URL` as Railway
       variables. Do not paste secrets into the repository.
+- [ ] Set `ROCKSTAR_JOIN_CHANNEL_ID` and `ROCKSTAR_LEAVE_CHANNEL_ID` to
+      appropriate channels in the test guild so welcome/leave can be tested
+      without editing production defaults.
 - [ ] Keep one running bot replica and set the start command to `python bot.py`.
 - [ ] Enable the Discord privileged intents needed by the existing bot,
       and invite the test bot with the permissions and role hierarchy required
@@ -20,6 +23,8 @@
 
 - [ ] Check `/help` navigation, member avatar/info, and welcome/leave.
 - [ ] Check owner-only commands, the bot switch, and moderation role hierarchy.
+- [ ] Lock and unlock a disposable channel with inherited send permissions;
+      restart between actions and verify the original overwrite is restored.
 - [ ] With disposable test roles and channels, confirm `/safety on` saves
       their state, then restart the bot and run `/safety off`. Verify the
       original role assignments and channel permission overwrites return.
