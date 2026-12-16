@@ -1,6 +1,7 @@
 import math
 import secrets
 import discord
+from utils.embeds import branded_embed
 from discord import app_commands
 from discord.ext import commands
 from utils.database import EconomyError
@@ -63,7 +64,7 @@ class Mines(commands.Cog):
                     cash_view=CashoutView(self,u,current["game_id"],len(current["revealed"]))
         except EconomyError as exc:
             body=str(exc)
-        await i.followup.send(embed=discord.Embed(title="⭐ Mines",description=body,color=0xFFD700),view=view,ephemeral=True)
+        await i.followup.send(embed=branded_embed(section="Casino", title="⭐ Mines",description=body,color=0xFFD700),view=view,ephemeral=True)
         if cash_view is not None:
             await i.followup.send("Collect your current return:",view=cash_view,ephemeral=True)
 
