@@ -371,3 +371,180 @@ class FoundationTests(unittest.IsolatedAsyncioTestCase):
             await cog.rps.callback(cog,m,app_commands.Choice(name="paper",value="paper"),100)
             await cog.rps.callback(cog,m,app_commands.Choice(name="paper",value="paper"),100)
         self.assertEqual((await self.db.balance(1,10))["wallet"],1900)
+
+    async def test_channel_lock_restores_original_permission_after_restart(self):
+        from cogs.moderation import Moderation
+        import discord
+        state=discord.PermissionOverwrite(view_channel=True)
+        role=object()
+        guild=SimpleNamespace(id=1,default_role=role)
+        def current(_role):
+            return discord.PermissionOverwrite.from_pair(*state.pair())
+        async def update(_role,*,overwrite,reason):
+            nonlocal state
+            state=overwrite if overwrite is not None else discord.PermissionOverwrite()
+        channel=SimpleNamespace(id=55,guild=guild,overwrites_for=current,
+                                set_permissions=AsyncMock(side_effect=update))
+        def interaction():
+            i=self.interaction(10)
+            i.guild=guild
+            i.channel=channel
+            return i
+        before=Moderation(self.bot)
+        await before.cog_load()
+        await before.lock.callback(before,interaction())
+        self.assertIs(state.send_messages,False)
+        await before.lock.callback(before,interaction())
+        async with self.db.pool.acquire() as c:
+            row=await c.fetchrow("SELECT previous_send,active FROM rc_channel_locks WHERE channel_id=55")
+            self.assertIsNone(row["previous_send"])
+            self.assertTrue(row["active"])
+        restarted=Moderation(self.bot)
+        await restarted.cog_load()
+        await restarted.unlock.callback(restarted,interaction())
+        self.assertIsNone(state.send_messages)
+        self.assertTrue(state.view_channel)
+        # A repeated unlock must not turn inherited permission into explicit allow.
+        await restarted.unlock.callback(restarted,interaction())
+        self.assertIsNone(state.send_messages)
+        self.assertEqual(channel.set_permissions.await_count,3)
+        # A new lock cycle should capture a new starting permission.
+        state.send_messages=True
+        await restarted.lock.callback(restarted,interaction())
+        await restarted.unlock.callback(restarted,interaction())
+        self.assertIs(state.send_messages,True)
+        await restarted.on_guild_channel_delete(channel)
+        async with self.db.pool.acquire() as c:
+            self.assertFalse(await c.fetchval("SELECT 1 FROM rc_channel_locks WHERE channel_id=55"))
+
+    async def test_channel_lock_keeps_backup_if_discord_rejects_restore(self):
+        from cogs.moderation import Moderation
+        import discord
+        guild=SimpleNamespace(id=1,default_role=object())
+        channel=SimpleNamespace(id=55,guild=guild,overwrites_for=lambda _:discord.PermissionOverwrite(send_messages=None),
+                                set_permissions=AsyncMock())
+        def interaction():
+            i=self.interaction(10)
+            i.guild=guild
+            i.channel=channel
+            return i
+        cog=Moderation(self.bot)
+        await cog.cog_load()
+        await cog.lock.callback(cog,interaction())
+        channel.set_permissions.side_effect=discord.Forbidden(SimpleNamespace(status=403,reason="Forbidden"),"test")
+        await cog.unlock.callback(cog,interaction())
+        async with self.db.pool.acquire() as c:
+            self.assertTrue(await c.fetchval("SELECT active FROM rc_channel_locks WHERE channel_id=55"))
+        channel.set_permissions.side_effect=None
+        await cog.unlock.callback(cog,interaction())
+        async with self.db.pool.acquire() as c:
+            self.assertFalse(await c.fetchval("SELECT active FROM rc_channel_locks WHERE channel_id=55"))
+
+    async def test_autorole_persists_and_is_guild_scoped(self):
+        from cogs.moderation import Moderation
+        from unittest.mock import MagicMock
+        import discord
+        role=MagicMock(id=99,managed=False,permissions=discord.Permissions.none(),mention="<@&99>")
+        role.is_default.return_value=False
+        role.__ge__.return_value=False
+        guild=SimpleNamespace(id=1,owner_id=10,
+            me=SimpleNamespace(guild_permissions=discord.Permissions(manage_roles=True),top_role=object()),
+            get_role=lambda id:role if id==99 else None)
+        setting=Moderation(self.bot)
+        await setting.cog_load()
+        i=self.interaction(10)
+        i.guild=guild
+        await setting.autorole.callback(setting,i,role)
+        new=Moderation(self.bot)
+        await new.cog_load()
+        member=SimpleNamespace(guild=guild,add_roles=AsyncMock())
+        await new.on_member_join(member)
+        member.add_roles.assert_awaited_once_with(role,reason="Rockstar autorole")
+        member.guild=SimpleNamespace(id=2)
+        member.add_roles.reset_mock()
+        await new.on_member_join(member)
+        member.add_roles.assert_not_awaited()
+        await new.removeautorole.callback(new,i)
+        member.guild=guild
+        await new.on_member_join(member)
+        member.add_roles.assert_not_awaited()
+
+    async def test_persistent_games_recover_after_database_pool_reopen(self):
+        from cogs.blackjack import Blackjack
+        from cogs.mines import Mines
+        from cogs.poker import Poker
+        from cogs.jackpot import Jackpot
+        from utils.database import Database
+        i=self.interaction(10)
+        bj=Blackjack(self.bot)
+        # Deterministic ordinary blackjack hand: player 18, dealer 17.
+        with patch("cogs.blackjack.deck",return_value=[5,7,10,8,10]):
+            await bj.play(i,"start",100)
+        mines=self.interaction(20)
+        await Mines(self.bot).start.callback(Mines(self.bot),mines,100,1)
+        poker=self.interaction(30)
+        p=Poker(self.bot)
+        await p.create.callback(p,poker,100)
+        j=Jackpot(self.bot)
+        jackpot=self.interaction(40)
+        await j.join.callback(j,jackpot,100)
+        await j.join.callback(j,self.interaction(50),200)
+        self.assertEqual((await self.db.balance(1,10))["wallet"],900)
+        # Close the original pool completely and create a fresh Database.
+        await self.db.close()
+        uri=urlsplit(TEST_URL)
+        query=dict(parse_qsl(uri.query))
+        query["search_path"]=self.schema
+        isolated=urlunsplit((uri.scheme,uri.netloc,uri.path,urlencode(query),uri.fragment))
+        self.db=Database()
+        self.addAsyncCleanup(self.db.close)
+        with patch.dict(os.environ,{"DATABASE_URL":isolated}):
+            await self.db.open()
+        # New cog objects have no in-memory state from the previous instance.
+        await Blackjack(self.bot).play(self.interaction(10),"stand",expected=str(i.id),revision=0)
+        await Mines(self.bot).cashout_game(self.interaction(20),str(mines.id),0)
+        async with self.db.pool.acquire() as c:
+            await c.execute("UPDATE rc_poker_tables SET expires=now()-interval '1 second'")
+            await c.execute("UPDATE rc_jackpot_rounds SET expires=now()-interval '1 second'")
+        # Invoke the actual scheduled cleanup callbacks on the reloaded cogs.
+        new_p=Poker(self.bot)
+        new_j=Jackpot(self.bot)
+        await new_p.expire_tables.coro(new_p)
+        with patch("cogs.jackpot.secrets.randbelow",return_value=0):
+            await new_j.expire.coro(new_j)
+            await new_j.expire.coro(new_j)
+        self.assertEqual((await self.db.balance(1,10))["wallet"],1100)
+        self.assertEqual((await self.db.balance(1,20))["wallet"],1000)
+        self.assertEqual((await self.db.balance(1,30))["wallet"],1000)
+        self.assertEqual((await self.db.balance(1,40))["wallet"],1200)
+        self.assertEqual((await self.db.balance(1,50))["wallet"],800)
+        async with self.db.pool.acquire() as c:
+            from utils.reconciliation import account_reconciliation
+            self.assertEqual(await account_reconciliation(c,1),[])
+            self.assertFalse(await c.fetchval("SELECT 1 FROM rc_poker_tables"))
+            self.assertFalse(await c.fetchval("SELECT 1 FROM rc_jackpot_rounds WHERE NOT settled"))
+
+    async def test_business_lifecycle_and_concurrent_collection(self):
+        from cogs.businesses import Businesses
+        from discord import app_commands
+        b=Businesses(self.bot)
+        kind=app_commands.Choice(name="lemonade",value="lemonade")
+        async with self.db.pool.acquire() as c,c.transaction():
+            await self.db.change(c,1,10,"fund-test","owner:add",10000)
+        await b.buy.callback(b,self.interaction(10),kind)
+        await b.buy.callback(b,self.interaction(10),kind)
+        self.assertEqual((await self.db.balance(1,10))["wallet"],6000)
+        async with self.db.pool.acquire() as c:
+            await c.execute("UPDATE rc_businesses SET collected_at=now()-interval '8 days'")
+        await asyncio.gather(*(b.collect.callback(b,self.interaction(10)) for _ in range(3)))
+        self.assertEqual((await self.db.balance(1,10))["wallet"],7750)
+        await b.upgrade.callback(b,self.interaction(10),kind)
+        self.assertEqual((await self.db.balance(1,10))["wallet"],5250)
+        await b.rename.callback(b,self.interaction(10),kind,"Rockstar Lemonade")
+        async with self.db.pool.acquire() as c:
+            self.assertEqual(await c.fetchval("SELECT nickname FROM rc_businesses"),"Rockstar Lemonade")
+            await c.execute("UPDATE rc_businesses SET collected_at=now()-interval '1 day'")
+        await b.sell.callback(b,self.interaction(10),kind)
+        self.assertEqual((await self.db.balance(1,10))["wallet"],9500)
+        async with self.db.pool.acquire() as c:
+            self.assertFalse(await c.fetchval("SELECT 1 FROM rc_businesses"))
