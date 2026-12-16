@@ -1,5 +1,6 @@
 import secrets
 import discord
+from utils.embeds import branded_embed
 from discord import app_commands
 from discord.ext import commands
 
@@ -8,7 +9,7 @@ class Entertainment(commands.Cog):
         self.bot=bot
 
     async def send(self,i,title,body):
-        await i.response.send_message(embed=discord.Embed(title="⭐ "+title,description=body,color=0xFFD700),allowed_mentions=discord.AllowedMentions.none())
+        await i.response.send_message(embed=branded_embed(section="Entertainment", title="⭐ "+title,description=body,color=0xFFD700),allowed_mentions=discord.AllowedMentions.none())
 
     @app_commands.command(name="8ball",description="Ask the magic eight ball")
     async def eightball(self,interaction:discord.Interaction,question:str):
