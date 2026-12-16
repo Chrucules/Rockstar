@@ -4,6 +4,7 @@ import logging
 import secrets
 
 import discord
+from utils.embeds import branded_embed
 from discord import app_commands
 from discord.ext import commands
 
@@ -20,7 +21,7 @@ SCHEMA="""CREATE TABLE IF NOT EXISTS rc_fun_results (
 ); CREATE INDEX IF NOT EXISTS rc_fun_results_user ON rc_fun_results(guild_id,user_id,game);"""
 
 def embed(title,body):
-    return discord.Embed(title="⭐ "+title,description=body,color=COLOR)
+    return branded_embed(section="Entertainment", title="⭐ "+title,description=body,color=COLOR)
 
 class GameView(discord.ui.View):
     def __init__(self,cog,i,game,players):
