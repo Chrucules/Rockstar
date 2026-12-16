@@ -1,6 +1,7 @@
 import logging
 import secrets
 import discord
+from utils.embeds import branded_embed
 from discord import app_commands
 from discord.ext import commands, tasks
 from utils.database import EconomyError
@@ -60,7 +61,7 @@ class Jackpot(commands.Cog):
                     body=str(exc)
         except EconomyError as exc:
             body=str(exc)
-        await i.followup.send(embed=discord.Embed(title="⭐ Jackpot",description=body,color=0xFFD700),ephemeral=True)
+        await i.followup.send(embed=branded_embed(section="Casino", title="⭐ Jackpot",description=body,color=0xFFD700),ephemeral=True)
 
     @jackpot.command(name="join",description="Enter the three-minute jackpot round")
     async def join(self,interaction:discord.Interaction,wager:app_commands.Range[int,1,1000000]):
