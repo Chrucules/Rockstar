@@ -36,9 +36,14 @@ class RewardsExtra(commands.Cog):
                 if ready is None:
                     raise EconomyError("Mission is on cooldown.")
                 success = secrets.randbelow(100)<55
-                delta = min(1000+secrets.randbelow(2001),1000000000-row["wallet"]) if success else -min(row["wallet"],500+secrets.randbelow(501))
+                if success:
+                    earned=1000+secrets.randbelow(2001)
+                    reserved=await db.payout(conn,g,u,str(interaction.id),"crime",earned)
+                    return f"Mission successful: +{earned:,} RC." + (
+                        f" {reserved:,} RC reserved for /claimpayouts." if reserved else "")
+                delta=-min(row["wallet"],500+secrets.randbelow(501))
                 await db.change(conn,g,u,str(interaction.id),"crime",delta)
-                return f"Mission {'successful' if success else 'failed'}: {delta:+,} RC."
+                return f"Mission failed: {delta:+,} RC."
         await self.run(interaction,action)
 
     @app_commands.command(description="View and claim daily and weekly quest rewards")
