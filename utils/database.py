@@ -22,6 +22,14 @@ CREATE TABLE IF NOT EXISTS rc_pending_payouts (
 CREATE TABLE IF NOT EXISTS rc_payout_totals (
  operation_id TEXT PRIMARY KEY REFERENCES rc_ledger(operation_id), amount BIGINT NOT NULL CHECK(amount>=0)
 );
+CREATE TABLE IF NOT EXISTS rc_casino_settings (
+ guild_id BIGINT PRIMARY KEY, enabled BOOLEAN NOT NULL DEFAULT TRUE
+);
+CREATE TABLE IF NOT EXISTS rc_casino_limits (
+ guild_id BIGINT NOT NULL,user_id BIGINT NOT NULL,
+ daily_limit BIGINT NOT NULL DEFAULT 10000000 CHECK(daily_limit BETWEEN 0 AND 10000000),
+ excluded_until TIMESTAMPTZ, PRIMARY KEY(guild_id,user_id)
+);
 CREATE TABLE IF NOT EXISTS rc_cooldowns (
  guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL, reward TEXT NOT NULL,
  available_at TIMESTAMPTZ NOT NULL,
@@ -69,6 +77,20 @@ class Database:
 
     async def change(self,conn,guild,user,operation,kind,wallet_delta,bank_delta=0):
         row = await self.account(conn,guild,user)
+        if wallet_delta<0 and kind in ("coinflip:stake","dice:stake","slots:stake","rps:stake","blackjack:stake","mines:stake","poker:buyin","jackpot:stake"):
+            await conn.execute("INSERT INTO rc_casino_settings(guild_id) VALUES($1) ON CONFLICT DO NOTHING",guild)
+            enabled=await conn.fetchval("SELECT enabled FROM rc_casino_settings WHERE guild_id=$1 FOR SHARE",guild)
+            if not enabled:
+                raise EconomyError("Casino is disabled in this server.")
+            await conn.execute("INSERT INTO rc_casino_limits(guild_id,user_id) VALUES($1,$2) ON CONFLICT DO NOTHING",guild,user)
+            limits=await conn.fetchrow("SELECT daily_limit,coalesce(excluded_until>now(),FALSE) AS excluded FROM rc_casino_limits WHERE guild_id=$1 AND user_id=$2 FOR UPDATE",guild,user)
+            if limits["excluded"]:
+                raise EconomyError("Your casino self-exclusion is active.")
+            used=await conn.fetchval("""SELECT coalesce(sum(-wallet_delta),0) FROM rc_ledger
+                WHERE guild_id=$1 AND user_id=$2 AND created_at>=date_trunc('day',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+                AND wallet_delta<0 AND kind IN ('coinflip:stake','dice:stake','slots:stake','rps:stake','blackjack:stake','mines:stake','poker:buyin','jackpot:stake')""",guild,user)
+            if used-wallet_delta>limits["daily_limit"]:
+                raise EconomyError("Daily casino wager limit reached.")
         wallet = row["wallet"] + wallet_delta
         bank = row["bank"] + bank_delta
         if not 0 <= wallet <= 1000000000 or not 0 <= bank <= 10000000000:
