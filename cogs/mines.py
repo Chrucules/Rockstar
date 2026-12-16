@@ -18,6 +18,18 @@ class MineBoard(discord.ui.View):
             button.callback=callback
             self.add_item(button)
 
+class CashoutView(discord.ui.View):
+    def __init__(self,cog,owner,game,revision):
+        super().__init__(timeout=180)
+        button=discord.ui.Button(label="Cash Out",style=discord.ButtonStyle.success,custom_id=f"rc:mines:cash:{game}:{revision}")
+        async def callback(i):
+            if i.user.id!=owner:
+                await i.response.send_message("Not your game.",ephemeral=True)
+                return
+            await cog.cashout_game(i,game,revision)
+        button.callback=callback
+        self.add_item(button)
+
 class Mines(commands.Cog):
     mines=app_commands.Group(name="mines",description="Play fictional credit mines",guild_only=True)
     def __init__(self,bot):
@@ -31,6 +43,7 @@ class Mines(commands.Cog):
             return
         db=economy.db
         view=None
+        cash_view=None
         try:
             async with db.pool.acquire() as c,c.transaction():
                 await c.execute("SELECT pg_advisory_xact_lock(748291035)")
@@ -47,9 +60,12 @@ class Mines(commands.Cog):
                 current=await c.fetchrow("SELECT game_id,revealed FROM rc_mines WHERE guild_id=$1 AND user_id=$2",g,u)
                 if current:
                     view=MineBoard(self,u,current["game_id"],current["revealed"])
+                    cash_view=CashoutView(self,u,current["game_id"],len(current["revealed"]))
         except EconomyError as exc:
             body=str(exc)
         await i.followup.send(embed=discord.Embed(title="⭐ Mines",description=body,color=0xFFD700),view=view,ephemeral=True)
+        if cash_view is not None:
+            await i.followup.send("Collect your current return:",view=cash_view,ephemeral=True)
 
     def payout(self,row,revealed):
         n=len(revealed)
@@ -96,6 +112,9 @@ class Mines(commands.Cog):
 
     @mines.command(name="cashout",description="Collect the current mines return")
     async def cashout(self,interaction:discord.Interaction):
+        await self.cashout_game(interaction)
+
+    async def cashout_game(self,interaction,expected=None,revision=None):
         async def action(db,c,g,u,row):
             if not row:
                 raise EconomyError("No active game.")
@@ -103,7 +122,7 @@ class Mines(commands.Cog):
             await db.payout(c,g,u,row["game_id"]+":result","mines:result",payout)
             await c.execute("DELETE FROM rc_mines WHERE guild_id=$1 AND user_id=$2",g,u)
             return f"Cashed out {payout:,} RC."
-        await self.run(interaction,action)
+        await self.run(interaction,action,expected,revision)
 
     @mines.command(name="board",description="Resume viewing your active board")
     async def status(self,interaction:discord.Interaction):
