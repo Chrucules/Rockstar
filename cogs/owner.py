@@ -6,7 +6,8 @@ import discord
 from discord.ext import commands
 
 import config
-from utils.embeds import success, error
+from utils.embeds import section_helpers
+create_embed, success, error, info = section_helpers("Security")
 from utils.safety_store import SafetyStore
 
 
