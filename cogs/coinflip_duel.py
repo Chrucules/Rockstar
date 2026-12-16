@@ -25,8 +25,12 @@ class CoinflipDuel(commands.Cog):
                     expires TIMESTAMPTZ NOT NULL DEFAULT now()+interval '5 minutes',
                     status TEXT NOT NULL DEFAULT 'pending',winner BIGINT,
                     CHECK(challenger<>opponent))""")
-                await c.execute("UPDATE rc_coinflip_duels SET status='expired' WHERE status='pending' AND expires<=now()")
-                body=await action(db,c,i.guild_id,i.user.id)
+                await c.execute("UPDATE rc_coinflip_duels SET status='expired' WHERE status='pending' AND expires<=clock_timestamp()")
+                try:
+                    async with c.transaction():
+                        body=await action(db,c,i.guild_id,i.user.id)
+                except EconomyError as exc:
+                    body=str(exc)
         except EconomyError as exc:
             body=str(exc)
         await i.followup.send(embed=discord.Embed(title="⭐ Coinflip Duel",description=body,color=0xFFD700),ephemeral=True)
@@ -61,7 +65,7 @@ class CoinflipDuel(commands.Cog):
         await self.run(interaction,action)
 
     async def lookup(self,c,g,challenge_id):
-        if not challenge_id.isascii() or not challenge_id.isdecimal() or len(challenge_id)>19 or int(challenge_id)>9223372036854775807:
+        if not challenge_id.isascii() or not challenge_id.isdecimal() or len(challenge_id)>19 or not 0<int(challenge_id)<=9223372036854775807:
             raise EconomyError("Invalid challenge ID.")
         row=await c.fetchrow("SELECT * FROM rc_coinflip_duels WHERE id=$1 AND guild_id=$2 FOR UPDATE",int(challenge_id),g)
         if row is None:
@@ -89,3 +93,4 @@ class CoinflipDuel(commands.Cog):
 
 async def setup(bot):
     await bot.add_cog(CoinflipDuel(bot))
+
