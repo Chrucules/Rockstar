@@ -15,6 +15,10 @@ CREATE TABLE IF NOT EXISTS rc_ledger (
  wallet_delta BIGINT NOT NULL, bank_delta BIGINT NOT NULL,
  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+CREATE TABLE IF NOT EXISTS rc_pending_payouts (
+ operation_id TEXT PRIMARY KEY, guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL,
+ amount BIGINT NOT NULL CHECK(amount >= 0), kind TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS rc_cooldowns (
  guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL, reward TEXT NOT NULL,
  available_at TIMESTAMPTZ NOT NULL,
@@ -75,6 +79,30 @@ class Database:
         await conn.execute("UPDATE rc_accounts SET wallet=$3,bank=$4 WHERE guild_id=$1 AND user_id=$2",
                            guild,user,wallet,bank)
         return wallet,bank
+
+    async def payout(self,conn,guild,user,operation,kind,amount):
+        if type(amount) is not int or amount < 0:
+            raise EconomyError("Invalid payout.")
+        row=await self.account(conn,guild,user)
+        immediate=min(amount,1000000000-row["wallet"])
+        await self.change(conn,guild,user,operation,kind,immediate)
+        await conn.execute("INSERT INTO rc_pending_payouts(operation_id,guild_id,user_id,amount,kind) VALUES($1,$2,$3,$4,$5)",operation,guild,user,amount-immediate,kind)
+
+    async def claim_payouts(self,guild,user,operation):
+        async with self.pool.acquire() as conn, conn.transaction():
+            row=await self.account(conn,guild,user)
+            space=1000000000-row["wallet"]
+            rows=await conn.fetch("SELECT operation_id,amount FROM rc_pending_payouts WHERE guild_id=$1 AND user_id=$2 AND amount>0 ORDER BY operation_id FOR UPDATE",guild,user)
+            claimed=0
+            for pending in rows:
+                take=min(space,pending["amount"])
+                if not take:
+                    break
+                await conn.execute("UPDATE rc_pending_payouts SET amount=amount-$2 WHERE operation_id=$1",pending["operation_id"],take)
+                claimed+=take
+                space-=take
+            await self.change(conn,guild,user,operation,"payout:claim",claimed)
+            return claimed,sum(p["amount"] for p in rows)-claimed
 
     async def move(self,guild,user,operation,amount,deposit):
         if type(amount) is not int or amount <= 0 or amount > 10000000000:
