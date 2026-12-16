@@ -44,9 +44,18 @@ SAFETY_MODE = False
 # JOIN / LEAVE SETTINGS
 # ==========================
 
-JOIN_CHANNEL_ID = 1529493555779993600
+def channel_id(variable, default):
+    raw = os.getenv(variable)
+    if raw is None:
+        return default
+    if not raw.isascii() or not raw.isdecimal() or len(raw)>20 or not 0 < int(raw) < 2**64:
+        raise RuntimeError(f"{variable} must be a valid Discord channel ID")
+    return int(raw)
 
-LEAVE_CHANNEL_ID = 1529493555779993600
+
+JOIN_CHANNEL_ID = channel_id("ROCKSTAR_JOIN_CHANNEL_ID", 1529493555779993600)
+
+LEAVE_CHANNEL_ID = channel_id("ROCKSTAR_LEAVE_CHANNEL_ID", 1529493555779993600)
 
 
 # ==========================
