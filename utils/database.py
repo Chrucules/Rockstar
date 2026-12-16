@@ -1,0 +1,106 @@
+"""Transactional, guild-scoped fictional credit accounts."""
+import os
+import asyncpg
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS rc_accounts (
+ guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL,
+ wallet BIGINT NOT NULL DEFAULT 1000 CHECK(wallet BETWEEN 0 AND 1000000000),
+ bank BIGINT NOT NULL DEFAULT 0 CHECK(bank BETWEEN 0 AND 10000000000),
+ PRIMARY KEY(guild_id,user_id)
+);
+CREATE TABLE IF NOT EXISTS rc_ledger (
+ operation_id TEXT PRIMARY KEY, guild_id BIGINT NOT NULL,
+ user_id BIGINT NOT NULL, kind TEXT NOT NULL,
+ wallet_delta BIGINT NOT NULL, bank_delta BIGINT NOT NULL,
+ created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS rc_cooldowns (
+ guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL, reward TEXT NOT NULL,
+ available_at TIMESTAMPTZ NOT NULL,
+ PRIMARY KEY(guild_id,user_id,reward)
+);
+"""
+
+class EconomyError(Exception):
+    pass
+
+class Database:
+    def __init__(self):
+        self.pool = None
+
+    async def open(self):
+        url = os.environ.get("DATABASE_URL")
+        if not url:
+            raise RuntimeError("DATABASE_URL is required")
+        self.pool = await asyncpg.create_pool(url, min_size=1, max_size=5, command_timeout=15)
+        try:
+            async with self.pool.acquire() as conn:
+                async with conn.transaction():
+                    await conn.execute("SELECT pg_advisory_xact_lock(748291031)")
+                    await conn.execute(SCHEMA)
+        except BaseException:
+            await self.close()
+            raise
+
+    async def close(self):
+        if self.pool is not None:
+            await self.pool.close()
+            self.pool = None
+
+    async def account(self, conn, guild, user):
+        await conn.execute(
+            "INSERT INTO rc_accounts(guild_id,user_id) VALUES($1,$2) ON CONFLICT DO NOTHING",
+            guild,user)
+        return await conn.fetchrow(
+            "SELECT wallet,bank FROM rc_accounts WHERE guild_id=$1 AND user_id=$2 FOR UPDATE",
+            guild,user)
+
+    async def balance(self,guild,user):
+        async with self.pool.acquire() as conn, conn.transaction():
+            return dict(await self.account(conn,guild,user))
+
+    async def change(self,conn,guild,user,operation,kind,wallet_delta,bank_delta=0):
+        row = await self.account(conn,guild,user)
+        wallet = row["wallet"] + wallet_delta
+        bank = row["bank"] + bank_delta
+        if not 0 <= wallet <= 1000000000 or not 0 <= bank <= 10000000000:
+            raise EconomyError("Insufficient funds or balance limit exceeded.")
+        inserted = await conn.fetchval(
+            """INSERT INTO rc_ledger(operation_id,guild_id,user_id,kind,wallet_delta,bank_delta)
+               VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING RETURNING operation_id""",
+            operation,guild,user,kind,wallet_delta,bank_delta)
+        if inserted is None:
+            raise EconomyError("Transaction already processed.")
+        await conn.execute("UPDATE rc_accounts SET wallet=$3,bank=$4 WHERE guild_id=$1 AND user_id=$2",
+                           guild,user,wallet,bank)
+        return wallet,bank
+
+    async def move(self,guild,user,operation,amount,deposit):
+        if type(amount) is not int or amount <= 0 or amount > 10000000000:
+            raise EconomyError("Invalid amount.")
+        async with self.pool.acquire() as conn, conn.transaction():
+            return await self.change(conn,guild,user,operation,"deposit" if deposit else "withdraw",
+                                     -amount if deposit else amount,amount if deposit else -amount)
+
+    async def pay(self,guild,sender,recipient,operation,amount):
+        if sender == recipient or type(amount) is not int or not 0 < amount <= 1000000000:
+            raise EconomyError("Invalid transfer.")
+        async with self.pool.acquire() as conn, conn.transaction():
+            for user in sorted((sender,recipient)):
+                await self.account(conn,guild,user)
+            await self.change(conn,guild,sender,operation+":out","pay",-amount)
+            await self.change(conn,guild,recipient,operation+":in","receive",amount)
+
+    async def reward(self,guild,user,operation,kind,amount,seconds):
+        async with self.pool.acquire() as conn, conn.transaction():
+            await self.account(conn,guild,user)
+            ready = await conn.fetchval(
+                """INSERT INTO rc_cooldowns(guild_id,user_id,reward,available_at)
+                   VALUES($1,$2,$3,now()+$4*interval '1 second')
+                   ON CONFLICT(guild_id,user_id,reward) DO UPDATE SET available_at=EXCLUDED.available_at
+                   WHERE rc_cooldowns.available_at <= now() RETURNING available_at""",
+                guild,user,kind,float(seconds))
+            if ready is None:
+                raise EconomyError("Reward is on cooldown.")
+            return await self.change(conn,guild,user,operation,kind,amount)
