@@ -22,6 +22,7 @@ class Poker(commands.Cog):
             stack BIGINT NOT NULL CHECK(stack>=0),PRIMARY KEY(table_id,user_id),
             UNIQUE(guild_id,user_id))""")
         await c.execute("ALTER TABLE rc_poker_tables ADD COLUMN IF NOT EXISTS hand TEXT")
+        await c.execute("""CREATE TABLE IF NOT EXISTS rc_poker_results (table_id BIGINT NOT NULL,guild_id BIGINT NOT NULL,user_id BIGINT NOT NULL,buyin BIGINT NOT NULL,returned BIGINT NOT NULL,PRIMARY KEY(table_id,user_id))""")
 
         await c.execute("ALTER TABLE rc_poker_tables ADD COLUMN IF NOT EXISTS expires TIMESTAMPTZ NOT NULL DEFAULT now()+interval '15 minutes'")
 
@@ -145,7 +146,7 @@ class Poker(commands.Cog):
                 p=players[index]
                 bets[p]=min(stacks[p],amount)
                 stacks[p]-=bets[p]
-            state={"players":players,"hole":hole,"deck":cards,"community":[],"dealer":dealer,"turn":(big+1)%len(players),"street":"preflop","bets":bets,"contributions":dict(bets),"stacks":stacks,"folded":[],"blind":blind,"acted":[]}
+            state={"players":players,"hole":hole,"deck":cards,"community":[],"dealer":dealer,"turn":(big+1)%len(players),"street":"preflop","bets":bets,"contributions":dict(bets),"stacks":stacks,"folded":[],"blind":blind,"acted":[],"last_raise":blind,"acted_at":{}}
             await c.execute("UPDATE rc_poker_tables SET status='active',hand=$2,expires=now()+interval '90 seconds' WHERE id=$1",table["id"],json.dumps(state))
             return f"Hand dealt. Blinds: {blind//2}/{blind} RC. Use /poker cards to view your private cards."
         await self.run(interaction,action)
@@ -183,6 +184,7 @@ class Poker(commands.Cog):
         for p in sorted(state["players"],key=int):
             total=state["stacks"][p]+payouts[p]
             await db.payout(c,g,int(p),f"poker:{row['id']}:settle:{p}","poker:result",total)
+            await c.execute("INSERT INTO rc_poker_results VALUES($1,$2,$3,$4,$5)",row["id"],g,int(p),row["buyin"],total)
             lines.append(f"<@{p}>: {total:,} RC returned")
         await c.execute("DELETE FROM rc_poker_tables WHERE id=$1",row["id"])
         return "Hand finished.\\n"+"\\n".join(lines)
@@ -192,6 +194,8 @@ class Poker(commands.Cog):
     async def act(self,interaction:discord.Interaction,move:app_commands.Choice[str],amount:app_commands.Range[int,0,6000000]=0):
         async def action(db,c,g,u):
             row,s=await self.active_hand(c,g,u)
+            if await c.fetchval("SELECT expires<=now() FROM rc_poker_tables WHERE id=$1",row["id"]):
+                raise EconomyError("Turn expired; wait for automatic folding.")
             return await self.advance(db,c,g,row,s,str(u),move.value,amount)
         await self.run(interaction,action)
 
@@ -202,6 +206,8 @@ class Poker(commands.Cog):
         due=highest-s["bets"][p]
         stack=s["stacks"][p]
         paid=0
+        last_raise=s.setdefault("last_raise",s["blind"])
+        acted_at=s.setdefault("acted_at",{})
         if m=="fold":
             s["folded"].append(p)
         elif m=="check":
@@ -213,15 +219,21 @@ class Poker(commands.Cog):
             paid=stack if m=="all-in" else amount
             if paid>stack or paid<=0:
                 raise EconomyError("Invalid amount.")
-            if paid>due and paid-due<s["blind"]:
-                raise EconomyError("Raise must be at least one big blind above the call.")
+            if paid>due:
+                if p in acted_at and highest-acted_at[p]<last_raise:
+                    raise EconomyError("Betting has not reopened for you.")
+                if paid-due<last_raise and paid!=stack:
+                    raise EconomyError(f"Minimum raise increment: {last_raise:,} RC.")
             if m=="raise" and paid<=due:
                 raise EconomyError("Raise must exceed the call.")
-            if paid>due:
+            if paid>due and paid-due>=last_raise:
+                s["last_raise"]=paid-due
                 s["acted"]=[]
+                acted_at.clear()
         s["stacks"][p]-=paid
         s["bets"][p]+=paid
         s["contributions"][p]+=paid
+        acted_at[p]=max(s["bets"].values())
         if p not in s["acted"]:
             s["acted"].append(p)
         while True:
@@ -248,9 +260,22 @@ class Poker(commands.Cog):
             s["street"]={"preflop":"flop","flop":"turn","turn":"river"}[s["street"]]
             s["bets"]={x:0 for x in s["players"]}
             s["acted"]=[]
+            s["acted_at"]={}
+            s["last_raise"]=s["blind"]
             s["turn"]=s["dealer"]
         await c.execute("UPDATE rc_poker_tables SET hand=$2,expires=now()+interval '90 seconds' WHERE id=$1",row["id"],json.dumps(s))
         return f"{s['street']} | Pot: {sum(s['contributions'].values()):,} RC | Next: <@{s['players'][s['turn']]}>"
+
+    @poker.command(name="rules",description="Read poker rules and betting instructions")
+    async def rules(self,interaction:discord.Interaction):
+        await interaction.response.send_message("Texas Hold'em: 2–6 players, two private cards, five community cards. Best five cards win. Blinds are based on buy-in. Use /poker act to fold, check, call, raise or go all-in. Raise amount is the total additional chips you commit, including the call. Short all-ins may not reopen betting. Turns expire after 90 seconds. Split and side pots are supported. Each table closes after one hand and remaining chips return to wallets. Fictional RC only.",ephemeral=True)
+
+    @poker.command(name="stats",description="View your completed poker hand statistics")
+    async def stats(self,interaction:discord.Interaction):
+        async def action(db,c,g,u):
+            r=await c.fetchrow("SELECT count(*) AS hands,count(*) FILTER(WHERE returned>buyin) AS profitable,coalesce(sum(returned-buyin),0) AS net FROM rc_poker_results WHERE guild_id=$1 AND user_id=$2",g,u)
+            return f"Hands: {r['hands']}\nProfitable hands: {r['profitable']}\nNet: {r['net']:,} RC"
+        await self.run(interaction,action)
 
 def card_name(card):
     return ("2","3","4","5","6","7","8","9","10","J","Q","K","A")[card%13]+("♠","♥","♦","♣")[card//13]
