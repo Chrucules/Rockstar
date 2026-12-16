@@ -1,12 +1,52 @@
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
+import logging
 from utils.database import EconomyError
 
 class RPSDuel(commands.Cog):
     duel=app_commands.Group(name="rpsduel",description="Challenge another player to RPS",guild_only=True)
     def __init__(self,bot):
         self.bot=bot
+
+    async def cog_load(self):
+        self.expire_matches.start()
+
+    async def cog_unload(self):
+        self.expire_matches.cancel()
+
+    @tasks.loop(seconds=30)
+    async def expire_matches(self):
+        economy=self.bot.get_cog("Economy")
+        if economy is None or economy.db.pool is None:
+            return
+        try:
+            async with economy.db.pool.acquire() as c,c.transaction():
+                await self.cleanup(c,economy)
+        except Exception:
+            logging.getLogger(__name__).exception("RPS expiration cleanup failed")
+
+    @expire_matches.before_loop
+    async def before_expire(self):
+        await self.bot.wait_until_ready()
+
+    async def cleanup(self,c,economy):
+        await c.execute("SELECT pg_advisory_xact_lock(748291037)")
+        await c.execute("""CREATE TABLE IF NOT EXISTS rc_rps_duels (
+            id BIGINT PRIMARY KEY,guild_id BIGINT NOT NULL,
+            challenger BIGINT NOT NULL,opponent BIGINT NOT NULL,
+            accepted BOOLEAN NOT NULL DEFAULT false,
+            first_move TEXT,second_move TEXT,
+            expires TIMESTAMPTZ NOT NULL DEFAULT now()+interval '5 minutes')""")
+        await c.execute("ALTER TABLE rc_rps_duels ADD COLUMN IF NOT EXISTS wager BIGINT NOT NULL DEFAULT 0")
+        await c.execute("ALTER TABLE rc_rps_duels ADD COLUMN IF NOT EXISTS settled BOOLEAN NOT NULL DEFAULT false")
+        expired=await c.fetch("SELECT * FROM rc_rps_duels WHERE expires<=now() AND NOT settled FOR UPDATE")
+        for row in expired:
+            if row["accepted"] and row["wager"]:
+                for uid in sorted((row["challenger"],row["opponent"])):
+                    await economy.db.change(c,row["guild_id"],uid,f"rps:{row['id']}:refund:{uid}","rps:result",row["wager"])
+            await c.execute("DELETE FROM rc_rps_duels WHERE id=$1",row["id"])
+        await c.execute("DELETE FROM rc_rps_duels WHERE expires<=now() AND settled")
 
     async def run(self,i,action):
         await i.response.defer(ephemeral=True)
@@ -16,22 +56,7 @@ class RPSDuel(commands.Cog):
             return
         try:
             async with economy.db.pool.acquire() as c,c.transaction():
-                await c.execute("SELECT pg_advisory_xact_lock(748291037)")
-                await c.execute("""CREATE TABLE IF NOT EXISTS rc_rps_duels (
-                    id BIGINT PRIMARY KEY,guild_id BIGINT NOT NULL,
-                    challenger BIGINT NOT NULL,opponent BIGINT NOT NULL,
-                    accepted BOOLEAN NOT NULL DEFAULT false,
-                    first_move TEXT,second_move TEXT,
-                    expires TIMESTAMPTZ NOT NULL DEFAULT now()+interval '5 minutes')""")
-                await c.execute("ALTER TABLE rc_rps_duels ADD COLUMN IF NOT EXISTS wager BIGINT NOT NULL DEFAULT 0")
-                await c.execute("ALTER TABLE rc_rps_duels ADD COLUMN IF NOT EXISTS settled BOOLEAN NOT NULL DEFAULT false")
-                expired=await c.fetch("SELECT * FROM rc_rps_duels WHERE expires<=now() AND NOT settled FOR UPDATE")
-                for row in expired:
-                    if row["accepted"] and row["wager"]:
-                        for uid in sorted((row["challenger"],row["opponent"])):
-                            await economy.db.change(c,row["guild_id"],uid,f"rps:{row['id']}:refund:{uid}","rps:result",row["wager"])
-                    await c.execute("DELETE FROM rc_rps_duels WHERE id=$1",row["id"])
-                await c.execute("DELETE FROM rc_rps_duels WHERE expires<=now() AND settled")
+                await self.cleanup(c,economy)
                 body=await action(c)
         except EconomyError as exc:
             body=str(exc)
