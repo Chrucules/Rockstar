@@ -59,5 +59,30 @@ class CasinoStatsIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["losses"],1)
         self.assertEqual(len(await recent_outcomes(c,1,10)),2)
         flows={r["game"]:r for r in await credit_flows(c,1,10)}
-        self.assertEqual(flows["rps"]["refunds"],100)
+        self.assertEqual(flows["rpsduel"]["refunds"],100)
         self.assertEqual(flows["blackjack"]["stakes"],100)
+
+    async def test_duels_and_solo_games_are_separate_without_ledger_changes(self):
+        from utils.casino_stats import settled_stats,credit_flows
+        c=self.conn
+        async with c.transaction():
+            for op,kind,stake,returned in (
+                ("100","coinflip",100,200),
+                ("coinflip:101:10","coinflip",100,0),
+                ("102","rps",100,100),
+            ):
+                await self.db.change(c,1,10,op+":stake",kind+":stake",-stake)
+                await self.db.payout(c,1,10,op+":result",kind+":result",returned)
+            await self.db.change(c,1,10,"rps:103:stake:10","rps:stake",-100)
+            await self.db.payout(c,1,10,"rps:103:result:10","rps:result",200)
+            await self.db.change(c,1,10,"rps:104:stake:10","rps:stake",-100)
+            await self.db.payout(c,1,10,"admincancel:rps:104:10","rps:refund",100)
+        rows={r["game"]:r for r in await settled_stats(c,1,10)}
+        self.assertEqual(set(rows),{"coinflip","coinflipduel","rps","rpsduel"})
+        self.assertEqual({k:r["net"] for k,r in rows.items()},
+                         {"coinflip":100,"coinflipduel":-100,"rps":0,"rpsduel":100})
+        self.assertEqual(summary(list(rows.values()))["played"],4)
+        flow={r["game"]:r for r in await credit_flows(c,1,10)}
+        self.assertEqual(flow["rpsduel"]["stakes"],200)
+        self.assertEqual(flow["rpsduel"]["refunds"],100)
+        self.assertEqual(flow["rps"]["stakes"],100)
