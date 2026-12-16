@@ -1,6 +1,7 @@
 import secrets
 import json
 import discord
+from utils.embeds import branded_embed
 from discord import app_commands
 from discord.ext import commands, tasks
 import logging
@@ -143,7 +144,7 @@ class Blackjack(commands.Cog):
                     body=f"Player: {p} ({score(p)})\\nDealer: {d[0]}, hidden\\nWager: {wager:,} RC"
         except EconomyError as exc:
             body=str(exc)
-        await i.followup.send(embed=discord.Embed(title="⭐ Blackjack",description=body.replace("\\n","\n"),color=0xFFD700),view=Controls(self,game,i.user.id,state.get("revision",0)) if active else None,ephemeral=True)
+        await i.followup.send(embed=branded_embed(section="Casino", title="⭐ Blackjack",description=body.replace("\\n","\n"),color=0xFFD700),view=Controls(self,game,i.user.id,state.get("revision",0)) if active else None,ephemeral=True)
 
     @app_commands.command(description="Start or resume blackjack with Hit and Stand")
     @app_commands.guild_only()
