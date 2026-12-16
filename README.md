@@ -40,6 +40,10 @@ PostgreSQL (guild-scoped balances, ledger, games, assets, owner state)
   IDs. Wallet overflow is retained for `/claimpayouts`.
 - `/economyadmin reconcile` reports unexplained ledger differences without
   changing balances.
+- Existing `/lock` and `/unlock` save and restore the original @everyone
+  send-message permission in PostgreSQL, including inherited permissions.
+  Legacy locks that have no saved snapshot retain the old explicit-unlock
+  behavior.
 - The existing `/safety` command saves its recovery snapshot in PostgreSQL
   before modifying Discord. Failed restoration preserves the backup for retry.
 - `ROCKSTAR_SAFETY_DB_PATH` is an optional **legacy import** path. Active
@@ -55,6 +59,9 @@ Python 3.12 and PostgreSQL are used by the integration tests.
 1. Install dependencies: `python -m pip install -r requirements.txt`.
 2. Configure `DISCORD_TOKEN` and `DATABASE_URL` in your environment. Never
    commit real credentials or use the live token/database for testing.
+   For a separate welcome/leave channel, optionally set
+   `ROCKSTAR_JOIN_CHANNEL_ID` and `ROCKSTAR_LEAVE_CHANNEL_ID` to channel IDs
+   in the test guild. If unset the original configured channels remain in use.
 3. Start the bot: `python bot.py`.
 
 For unit tests and disposable database integration tests, set
