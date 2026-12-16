@@ -6,6 +6,7 @@ import config
 from utils.database import EconomyError
 from utils.admin_controls import audit
 from utils.game_admin import active_games, cancel_game, GAMES
+from utils.reconciliation import account_reconciliation,payout_discrepancies
 from utils.progression import record_assets
 from cogs.shop import ITEMS, COLLECTIBLES, CHOICES, SCHEMA as SHOP_SCHEMA, SHOP_LOCK, available, move_item, item_label
 
@@ -210,6 +211,19 @@ class EconomyAdmin(commands.Cog):
             ledger=await c.fetchval("SELECT count(*) FROM rc_ledger WHERE guild_id=$1",g)
             return f"Accounts: {r['accounts']:,} | Frozen: {frozen:,}\nWallets: {int(r['wallet']):,} RC\nBanks: {int(r['bank']):,} RC\nReserved payouts: {int(pending):,} RC\nLedger entries: {ledger:,}\nCirculating liquid balance: {int(r['wallet']+r['bank']+pending):,} RC (excludes assets and active stakes)"
         await self.run(interaction,action)
+
+    @admin.command(name="reconcile",description="Check balances against ledger records; report only")
+    async def reconcile(self,interaction:discord.Interaction,member:discord.Member=None):
+        async def action(db,c,g):
+            u=member.id if member else None
+            rows=await account_reconciliation(c,g,u)
+            pending=await payout_discrepancies(c,g,u)
+            lines=[f"<@{r['user_id']}>: wallet {r['wallet']:,} vs ledger {int(r['logged_wallet']):,}; bank {r['bank']:,} vs ledger {int(r['logged_bank']):,}" for r in rows[:10]]
+            body="\n".join(lines) or "No wallet or bank discrepancies found."
+            if len(rows)>10:
+                body+="\nAdditional discrepancies not displayed; inspect members individually."
+            return body+f"\nPending-payout discrepancies: {pending:,}. No balances changed. Legacy accounts with unexplained opening balances may require manual review."
+        await self.run(interaction,action,member)
 
     @admin.command(name="diagnostics",description="Check database connectivity, economy mode and loaded cogs")
     async def diagnostics(self,interaction:discord.Interaction):
