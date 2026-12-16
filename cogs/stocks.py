@@ -1,5 +1,6 @@
 import secrets
 import discord
+from utils.embeds import branded_embed
 from discord import app_commands
 from discord.ext import commands, tasks
 import logging
@@ -94,7 +95,7 @@ class Stocks(commands.Cog):
                 body=await action(db,c,i.guild_id,i.user.id,epoch,quotes)
         except EconomyError as exc:
             body=str(exc)
-        await i.followup.send(embed=discord.Embed(title="⭐ Rockstar Exchange",description=body,color=0xFFD700),ephemeral=True)
+        await i.followup.send(embed=branded_embed(section="Marketplace", title="⭐ Rockstar Exchange",description=body,color=0xFFD700),ephemeral=True)
 
     @app_commands.command(description="View simulated stock prices")
     @app_commands.guild_only()
