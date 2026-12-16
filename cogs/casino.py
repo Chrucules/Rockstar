@@ -59,12 +59,19 @@ class Casino(commands.Cog):
     @app_commands.command(description="Play rock paper scissors against Rockstar")
     @app_commands.guild_only()
     @app_commands.choices(choice=[app_commands.Choice(name=x,value=x) for x in ("rock","paper","scissors")])
-    async def rps(self, interaction: discord.Interaction, wager: app_commands.Range[int,1,1000000], choice: app_commands.Choice[str]):
+    async def rps(self, interaction: discord.Interaction, choice: app_commands.Choice[str], wager: app_commands.Range[int,0,1000000] = 0):
         def outcome():
             moves = ("rock","paper","scissors")
             bot = secrets.randbelow(3)
             diff = (moves.index(choice.value)-bot)%3
             return f"Rockstar chose {moves[bot]}.", wager*(1 if diff==0 else 2 if diff==1 else 0)
+        if wager == 0:
+            result, _ = outcome()
+            bot_move = result.split("chose ")[1].rstrip(".")
+            moves = ("rock","paper","scissors")
+            diff = (moves.index(choice.value)-moves.index(bot_move))%3
+            await interaction.response.send_message(embed=create_embed("Rock Paper Scissors", result+" "+("Tie!" if diff==0 else "You win!" if diff==1 else "You lose!")), ephemeral=True)
+            return
         await self.settle(interaction,wager,"rps",outcome)
 
 async def setup(bot):
