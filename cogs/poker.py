@@ -1,6 +1,6 @@
 import discord
 import json
-from utils.poker import shuffled_deck, best_hand, distribute_pots
+from utils.poker import shuffled_deck, best_hand, distribute_pots, validate_chips
 from discord import app_commands
 from discord.ext import commands, tasks
 import logging
@@ -25,6 +25,9 @@ class Poker(commands.Cog):
         await c.execute("""CREATE TABLE IF NOT EXISTS rc_poker_results (table_id BIGINT NOT NULL,guild_id BIGINT NOT NULL,user_id BIGINT NOT NULL,buyin BIGINT NOT NULL,returned BIGINT NOT NULL,PRIMARY KEY(table_id,user_id))""")
 
         await c.execute("ALTER TABLE rc_poker_tables ADD COLUMN IF NOT EXISTS expires TIMESTAMPTZ NOT NULL DEFAULT now()+interval '15 minutes'")
+        await c.execute("""CREATE TABLE IF NOT EXISTS rc_poker_actions (
+            interaction_id BIGINT PRIMARY KEY,table_id BIGINT NOT NULL,guild_id BIGINT NOT NULL,
+            user_id BIGINT NOT NULL,created_at TIMESTAMPTZ NOT NULL DEFAULT now())""")
 
     async def cog_load(self):
         self.expire_tables.start()
@@ -94,7 +97,7 @@ class Poker(commands.Cog):
         async def action(db,c,g,u):
             if not table_id.isascii() or not table_id.isdecimal() or len(table_id)>19 or not 0<int(table_id)<2**63:
                 raise EconomyError("Invalid table ID.")
-            table=await c.fetchrow("SELECT * FROM rc_poker_tables WHERE id=$1 AND guild_id=$2 AND status='waiting'",int(table_id),g)
+            table=await c.fetchrow("SELECT * FROM rc_poker_tables WHERE id=$1 AND guild_id=$2 AND status='waiting' AND expires>clock_timestamp()",int(table_id),g)
             if not table:
                 raise EconomyError("Waiting table not found.")
             await self.seat(db,c,g,u,table,str(interaction.id)+":buyin")
@@ -127,7 +130,7 @@ class Poker(commands.Cog):
     @poker.command(name="start",description="Host only: deal a hand and post blinds")
     async def start(self,interaction:discord.Interaction):
         async def action(db,c,g,u):
-            table=await c.fetchrow("SELECT * FROM rc_poker_tables WHERE guild_id=$1 AND host=$2 AND status='waiting'",g,u)
+            table=await c.fetchrow("SELECT * FROM rc_poker_tables WHERE guild_id=$1 AND host=$2 AND status='waiting' AND expires>clock_timestamp()",g,u)
             if not table:
                 raise EconomyError("No waiting table you host.")
             rows=await c.fetch("SELECT user_id,stack FROM rc_poker_seats WHERE table_id=$1 ORDER BY user_id",table["id"])
@@ -173,6 +176,7 @@ class Poker(commands.Cog):
         await self.run(interaction,action)
 
     async def settle_hand(self,db,c,g,row,state):
+        validate_chips(state,row["buyin"])
         live=[p for p in state["players"] if p not in state["folded"]]
         if len(live)==1:
             rankings={live[0]:(0,)}
@@ -194,12 +198,19 @@ class Poker(commands.Cog):
     async def act(self,interaction:discord.Interaction,move:app_commands.Choice[str],amount:app_commands.Range[int,0,6000000]=0):
         async def action(db,c,g,u):
             row,s=await self.active_hand(c,g,u)
-            if await c.fetchval("SELECT expires<=now() FROM rc_poker_tables WHERE id=$1",row["id"]):
+            if await c.fetchval("SELECT expires<=clock_timestamp() FROM rc_poker_tables WHERE id=$1",row["id"]):
                 raise EconomyError("Turn expired; wait for automatic folding.")
+            inserted=await c.fetchval("""INSERT INTO rc_poker_actions(interaction_id,table_id,guild_id,user_id)
+                VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING RETURNING interaction_id""",interaction.id,row["id"],g,u)
+            if inserted is None:
+                raise EconomyError("This action was already processed.")
             return await self.advance(db,c,g,row,s,str(u),move.value,amount)
         await self.run(interaction,action)
 
     async def advance(self,db,c,g,row,s,p,m,amount):
+        validate_chips(s,row["buyin"])
+        if m not in ("fold","check","call","raise","all-in"):
+            raise EconomyError("Unknown poker action.")
         if s["players"][s["turn"]]!=p:
             raise EconomyError("Not your turn.")
         highest=max(s["bets"].values())
@@ -233,6 +244,7 @@ class Poker(commands.Cog):
         s["stacks"][p]-=paid
         s["bets"][p]+=paid
         s["contributions"][p]+=paid
+        validate_chips(s,row["buyin"])
         acted_at[p]=max(s["bets"].values())
         if p not in s["acted"]:
             s["acted"].append(p)
@@ -282,3 +294,4 @@ def card_name(card):
 
 async def setup(bot):
     await bot.add_cog(Poker(bot))
+
