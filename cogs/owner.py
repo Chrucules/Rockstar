@@ -1,5 +1,7 @@
 import json
 import os
+import asyncio
+from pathlib import Path
 
 import aiosqlite
 import discord
@@ -9,7 +11,7 @@ import config
 from utils.embeds import success, error
 
 
-DATABASE_PATH = "database/safety.db"
+DATABASE_PATH = os.getenv("ROCKSTAR_SAFETY_DB_PATH","database/safety.db")
 
 LOCKED_PERMISSIONS = (
     "send_messages",
@@ -28,10 +30,12 @@ class Owner(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.db_path = DATABASE_PATH
+        self.switch_lock=asyncio.Lock()
+        self.safety_lock=asyncio.Lock()
 
 
     async def cog_load(self):
-        os.makedirs("database", exist_ok=True)
+        Path(self.db_path).parent.mkdir(parents=True,exist_ok=True)
 
         async with aiosqlite.connect(self.db_path) as db:
             await db.execute("""
@@ -67,6 +71,13 @@ class Owner(commands.Cog):
             active_count = (await cursor.fetchone())[0]
 
         config.SAFETY_MODE = active_count > 0
+        economy=self.bot.get_cog("Economy")
+        async with economy.db.pool.acquire() as c,c.transaction():
+            await c.execute("""CREATE TABLE IF NOT EXISTS rc_bot_switch (
+                singleton BOOLEAN PRIMARY KEY CHECK(singleton),enabled BOOLEAN NOT NULL)""")
+            await c.execute("INSERT INTO rc_bot_switch VALUES(TRUE,TRUE) ON CONFLICT DO NOTHING")
+            config.BOT_ENABLED=await c.fetchval("SELECT enabled FROM rc_bot_switch WHERE singleton")
+
 
 
     def is_owner(self, user):
@@ -405,8 +416,8 @@ class Owner(commands.Cog):
                 )
 
                 await db.commit()
-
-            config.SAFETY_MODE = False
+                cursor=await db.execute("SELECT COUNT(*) FROM safety_state WHERE enabled=1")
+                config.SAFETY_MODE=(await cursor.fetchone())[0]>0
 
             return True, "Safety mode disabled. Roles and channels restored."
 
@@ -437,25 +448,17 @@ class Owner(commands.Cog):
 
         status = status.lower().strip()
 
-        if status == "on":
-            config.BOT_ENABLED = True
-
-            await interaction.response.send_message(
-                embed=success("Rockstar is now enabled.")
-            )
-
-        elif status == "off":
-            config.BOT_ENABLED = False
-
-            await interaction.response.send_message(
-                embed=success("Rockstar is now disabled.")
-            )
-
-        else:
-            await interaction.response.send_message(
-                embed=error("Use `/bot on` or `/bot off`."),
-                ephemeral=True
-            )
+        if status not in ("on","off"):
+            await interaction.response.send_message(embed=error("Use `/bot on` or `/bot off`."),ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        async with self.switch_lock:
+            economy=self.bot.get_cog("Economy")
+            enabled=status=="on"
+            async with economy.db.pool.acquire() as c:
+                await c.execute("UPDATE rc_bot_switch SET enabled=$1 WHERE singleton",enabled)
+            config.BOT_ENABLED=enabled
+        await interaction.followup.send(embed=success(f"Rockstar is now {'enabled' if enabled else 'disabled'}."),ephemeral=True)
 
 
     @discord.app_commands.command(
@@ -493,10 +496,12 @@ class Owner(commands.Cog):
 
         await interaction.response.defer(ephemeral=True)
 
-        if status == "on":
-            worked, message = await self.enable_safety(interaction.guild)
-        else:
-            worked, message = await self.disable_safety(interaction.guild)
+        # Serialize safety changes so overlapping requests cannot replace backups.
+        async with self.safety_lock:
+            if status == "on":
+                worked, message = await self.enable_safety(interaction.guild)
+            else:
+                worked, message = await self.disable_safety(interaction.guild)
 
         embed = success(message) if worked else error(message)
 
