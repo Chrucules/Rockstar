@@ -64,8 +64,6 @@ class Blackjack(commands.Cog):
         await c.execute("""CREATE TABLE IF NOT EXISTS rc_blackjack (
             guild_id BIGINT NOT NULL,user_id BIGINT NOT NULL,game_id TEXT NOT NULL,
             wager BIGINT NOT NULL,state TEXT NOT NULL,PRIMARY KEY(guild_id,user_id))""")
-        await c.execute("SELECT pg_advisory_xact_lock(748291038)")
-
         await c.execute("ALTER TABLE rc_blackjack ADD COLUMN IF NOT EXISTS expires TIMESTAMPTZ NOT NULL DEFAULT now()+interval '3 minutes'")
 
     async def cog_load(self):
