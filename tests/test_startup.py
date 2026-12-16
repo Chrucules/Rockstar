@@ -90,3 +90,35 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
             "You do not have permission to use this command.", ephemeral=True
         )
         interaction.response.send_message.assert_not_awaited()
+
+    async def test_staging_sync_uses_only_test_guild(self):
+        from unittest.mock import AsyncMock, patch
+        from bot import Rockstar
+        import config
+        bot=Rockstar()
+        self.addAsyncCleanup(bot.close)
+        @discord.app_commands.command(name="stagingprobe")
+        async def probe(interaction:discord.Interaction):
+            pass
+        bot.tree.add_command(probe)
+        bot.load_extension=AsyncMock()
+        bot.tree.sync=AsyncMock(return_value=[probe])
+        with patch.object(config,"TEST_GUILD_ID",123456):
+            await bot.setup_hook()
+        self.assertEqual(bot.load_extension.await_args_list[0].args,("cogs.economy",))
+        bot.tree.sync.assert_awaited_once_with(guild=discord.Object(id=123456))
+        self.assertEqual(bot.tree.get_commands(guild=discord.Object(id=123456)),[probe])
+
+    async def test_failed_cog_load_aborts_global_and_staging_sync(self):
+        from unittest.mock import AsyncMock, patch
+        from bot import Rockstar
+        import config
+        for test_guild in (None,123456):
+            bot=Rockstar()
+            self.addAsyncCleanup(bot.close)
+            bot.load_extension=AsyncMock(side_effect=RuntimeError("test failure"))
+            bot.tree.sync=AsyncMock()
+            with patch.object(config,"TEST_GUILD_ID",test_guild):
+                with self.assertRaisesRegex(RuntimeError,"command sync aborted"):
+                    await bot.setup_hook()
+            bot.tree.sync.assert_not_awaited()
