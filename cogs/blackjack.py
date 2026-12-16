@@ -2,7 +2,8 @@ import secrets
 import json
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
+import logging
 from utils.database import EconomyError
 
 def score(cards):
@@ -42,6 +43,48 @@ class Blackjack(commands.Cog):
     def __init__(self,bot):
         self.bot=bot
 
+    async def schema(self,c):
+        await c.execute("SELECT pg_advisory_xact_lock(748291038)")
+        await c.execute("""CREATE TABLE IF NOT EXISTS rc_blackjack (
+            guild_id BIGINT NOT NULL,user_id BIGINT NOT NULL,game_id TEXT NOT NULL,
+            wager BIGINT NOT NULL,state TEXT NOT NULL,PRIMARY KEY(guild_id,user_id))""")
+        await c.execute("SELECT pg_advisory_xact_lock(748291038)")
+
+        await c.execute("ALTER TABLE rc_blackjack ADD COLUMN IF NOT EXISTS expires TIMESTAMPTZ NOT NULL DEFAULT now()+interval '3 minutes'")
+
+    async def cog_load(self):
+        self.expire_games.start()
+
+    async def cog_unload(self):
+        self.expire_games.cancel()
+
+    @tasks.loop(seconds=15)
+    async def expire_games(self):
+        economy=self.bot.get_cog("Economy")
+        if economy is None or economy.db.pool is None:
+            return
+        db=economy.db
+        try:
+            async with db.pool.acquire() as c,c.transaction():
+                await self.schema(c)
+                rows=await c.fetch("SELECT * FROM rc_blackjack WHERE expires<=now() ORDER BY guild_id,user_id LIMIT 50 FOR UPDATE")
+                for row in rows:
+                    state=json.loads(row["state"])
+                    p,d,cards=state["player"],state["dealer"],state["deck"]
+                    while score(d)<17 and score(p)<=21:
+                        d.append(cards.pop())
+                    ps,ds=score(p),score(d)
+                    wager=row["wager"]
+                    payout=0 if ps>21 else wager*2 if ds>21 or ps>ds else wager if ps==ds else 0
+                    await db.payout(c,row["guild_id"],row["user_id"],row["game_id"]+":result","blackjack:result",payout)
+                    await c.execute("DELETE FROM rc_blackjack WHERE guild_id=$1 AND user_id=$2",row["guild_id"],row["user_id"])
+        except Exception:
+            logging.getLogger(__name__).exception("Blackjack expiration failed")
+
+    @expire_games.before_loop
+    async def before_expire(self):
+        await self.bot.wait_until_ready()
+
     async def play(self,i,action,wager=0,expected=None,revision=None):
         await i.response.defer(ephemeral=True)
         economy=self.bot.get_cog("Economy")
@@ -52,10 +95,7 @@ class Blackjack(commands.Cog):
         active=False
         try:
             async with db.pool.acquire() as c,c.transaction():
-                await c.execute("""CREATE TABLE IF NOT EXISTS rc_blackjack (
-                    guild_id BIGINT NOT NULL,user_id BIGINT NOT NULL,game_id TEXT NOT NULL,
-                    wager BIGINT NOT NULL,state TEXT NOT NULL,PRIMARY KEY(guild_id,user_id))""")
-                await c.execute("SELECT pg_advisory_xact_lock(748291038)")
+                await self.schema(c)
                 g,u=i.guild_id,i.user.id
                 await db.account(c,g,u)
                 row=await c.fetchrow("SELECT * FROM rc_blackjack WHERE guild_id=$1 AND user_id=$2 FOR UPDATE",g,u)
@@ -97,8 +137,8 @@ class Blackjack(commands.Cog):
                     await c.execute("DELETE FROM rc_blackjack WHERE guild_id=$1 AND user_id=$2",g,u)
                     body=f"Player: {p} ({ps})\\nDealer: {d} ({ds})\\nReturn: {payout:,} RC"
                 else:
-                    await c.execute("""INSERT INTO rc_blackjack VALUES($1,$2,$3,$4,$5)
-                        ON CONFLICT(guild_id,user_id) DO UPDATE SET state=EXCLUDED.state""",g,u,game,wager,json.dumps(state))
+                    await c.execute("""INSERT INTO rc_blackjack(guild_id,user_id,game_id,wager,state) VALUES($1,$2,$3,$4,$5)
+                        ON CONFLICT(guild_id,user_id) DO UPDATE SET state=EXCLUDED.state,expires=now()+interval '3 minutes'""",g,u,game,wager,json.dumps(state))
                     active=True
                     body=f"Player: {p} ({score(p)})\\nDealer: {d[0]}, hidden\\nWager: {wager:,} RC"
         except EconomyError as exc:
