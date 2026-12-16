@@ -1,4 +1,5 @@
 import discord
+from utils.embeds import branded_embed
 from discord import app_commands
 from discord.ext import commands
 from utils.database import EconomyError
@@ -30,12 +31,12 @@ class Businesses(commands.Cog):
                 result=await action(db,conn,interaction.guild_id,interaction.user.id)
         except EconomyError as exc:
             result=str(exc)
-        await interaction.followup.send(embed=discord.Embed(title="⭐ Rockstar Businesses",description=result,color=0xFFD700),ephemeral=True)
+        await interaction.followup.send(embed=branded_embed(section="Marketplace", title="⭐ Rockstar Businesses",description=result,color=0xFFD700),ephemeral=True)
 
     @business.command(name="shop",description="View available businesses and daily income")
     async def shop(self,interaction:discord.Interaction):
         body="\n".join(f"**{k}** — {p:,} RC | {r:,} RC/day" for k,(p,r) in CATALOG.items())
-        await interaction.response.send_message(embed=discord.Embed(title="⭐ Business shop",description=body,color=0xFFD700),ephemeral=True)
+        await interaction.response.send_message(embed=branded_embed(section="Marketplace", title="⭐ Business shop",description=body,color=0xFFD700),ephemeral=True)
 
     @business.command(name="buy",description="Purchase one business of a given type")
     @app_commands.choices(kind=[app_commands.Choice(name=k,value=k) for k in CATALOG])
