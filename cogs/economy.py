@@ -29,8 +29,18 @@ class Economy(commands.Cog):
     @app_commands.guild_only()
     async def balance(self, interaction: discord.Interaction):
         async def action():
-            row = await self.db.balance(interaction.guild_id, interaction.user.id)
-            return f"Wallet: **{row['wallet']:,} RC**\nBank: **{row['bank']:,} RC**\nTotal: **{row['wallet']+row['bank']:,} RC**"
+            g,u=interaction.guild_id,interaction.user.id
+            row = await self.db.balance(g,u)
+            async with self.db.pool.acquire() as c:
+                pending=await c.fetchval("SELECT coalesce(sum(amount),0) FROM rc_pending_payouts WHERE guild_id=$1 AND user_id=$2",g,u)
+                frozen=await c.fetchval("SELECT frozen FROM rc_account_controls WHERE guild_id=$1 AND user_id=$2",g,u)
+                maintenance=await c.fetchval("SELECT maintenance FROM rc_economy_controls WHERE guild_id=$1",g)
+            body=f"Wallet: **{row['wallet']:,} RC**\nBank: **{row['bank']:,} RC**\nTotal: **{row['wallet']+row['bank']:,} RC**\nReserved payouts: **{int(pending):,} RC**"
+            if frozen:
+                body+="\nOutgoing transactions are frozen."
+            if maintenance:
+                body+="\nEconomy maintenance is active."
+            return body
         await self.reply(interaction, action)
 
     async def move(self, interaction, amount, deposit):
@@ -62,7 +72,7 @@ class Economy(commands.Cog):
     async def reward(self, interaction, kind, amount, seconds):
         async def action():
             await self.db.reward(interaction.guild_id, interaction.user.id, str(interaction.id), kind, amount, seconds)
-            return f"You earned **{amount:,} RC**."
+            return f"You earned **{amount:,} RC**. Wallet overflow is preserved for /claimpayouts."
         await self.reply(interaction, action)
 
     @app_commands.command(name="daily", description="Claim your daily credits")
@@ -104,3 +114,4 @@ class Economy(commands.Cog):
 
 async def setup(bot):
     await bot.add_cog(Economy(bot))
+
