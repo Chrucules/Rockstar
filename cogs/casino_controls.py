@@ -1,4 +1,5 @@
 import discord
+from utils.embeds import branded_embed
 from discord import app_commands
 from discord.ext import commands
 
@@ -15,7 +16,7 @@ class CasinoControls(commands.Cog):
             return
         async with economy.db.pool.acquire() as c,c.transaction():
             body=await action(c,i.guild_id,i.user.id)
-        await i.followup.send(embed=discord.Embed(title="⭐ Casino",description=body,color=0xFFD700),ephemeral=True)
+        await i.followup.send(embed=branded_embed(section="Casino", title="⭐ Casino",description=body,color=0xFFD700),ephemeral=True)
 
     @casino.command(name="limits",description="View or lower your daily wagering limit")
     async def limits(self,interaction:discord.Interaction,daily:app_commands.Range[int,0,10000000]=None):
@@ -56,7 +57,7 @@ class CasinoControls(commands.Cog):
 
     @casino.command(name="odds",description="Read casino payout and probability rules")
     async def odds(self,interaction:discord.Interaction):
-        await interaction.response.send_message(embed=discord.Embed(title="⭐ Casino odds",color=0xFFD700,description="Coinflip: 50% win, 2x return.\nDice: 1/6 win, 6x return.\nSlots: six equally likely symbols per reel; triples return 3/4/5/7/10/25x, exactly one pair returns 1x. Expected return 66.67%.\nBot RPS: 1/3 each win, tie, loss; returns 2x/1x/0x.\nBlackjack: dealer stands on 17; normal win 2x, natural 2.5x rounded down, tie 1x.\nMines: safe probability depends on remaining tiles; payout uses 97% of inverse survival probability, capped at 100 million RC; zero reveals returns stake.\nPoker: player versus player, no fixed win probability.\nJackpot: entry divided by total pot; fewer than two entrants refunded.\nAll returns include the original stake. Fictional RC only."),ephemeral=True)
+        await interaction.response.send_message(embed=branded_embed(section="Casino", title="⭐ Casino odds",color=0xFFD700,description="Coinflip: 50% win, 2x return.\nDice: 1/6 win, 6x return.\nSlots: six equally likely symbols per reel; triples return 3/4/5/7/10/25x, exactly one pair returns 1x. Expected return 66.67%.\nBot RPS: 1/3 each win, tie, loss; returns 2x/1x/0x.\nBlackjack: dealer stands on 17; normal win 2x, natural 2.5x rounded down, tie 1x.\nMines: safe probability depends on remaining tiles; payout uses 97% of inverse survival probability, capped at 100 million RC; zero reveals returns stake.\nPoker: player versus player, no fixed win probability.\nJackpot: entry divided by total pot; fewer than two entrants refunded.\nAll returns include the original stake. Fictional RC only."),ephemeral=True)
 
 async def setup(bot):
     await bot.add_cog(CasinoControls(bot))
