@@ -19,30 +19,30 @@ def deck():
     return cards
 
 class Controls(discord.ui.View):
-    def __init__(self,cog):
-        super().__init__(timeout=None)
+    def __init__(self,cog,game,owner,revision):
+        super().__init__(timeout=180)
         self.cog=cog
+        self.game=game
+        self.owner=owner
+        self.revision=revision
+        for action in ("hit","stand"):
+            button=discord.ui.Button(label=action.title(),style=discord.ButtonStyle.primary if action=="hit" else discord.ButtonStyle.secondary,custom_id=f"rc:bj:{game}:{revision}:{action}")
+            async def callback(i,action=action):
+                await self.cog.play(i,action,expected=self.game,revision=self.revision)
+            button.callback=callback
+            self.add_item(button)
 
-    @discord.ui.button(label="Hit",style=discord.ButtonStyle.primary,custom_id="rc:blackjack:hit")
-    async def hit(self,i,button):
-        await self.cog.play(i,"hit")
-
-    @discord.ui.button(label="Stand",style=discord.ButtonStyle.secondary,custom_id="rc:blackjack:stand")
-    async def stand(self,i,button):
-        await self.cog.play(i,"stand")
+    async def interaction_check(self,i):
+        if i.user.id!=self.owner:
+            await i.response.send_message("This is not your game.",ephemeral=True)
+            return False
+        return True
 
 class Blackjack(commands.Cog):
     def __init__(self,bot):
         self.bot=bot
-        self.view=Controls(self)
 
-    async def cog_load(self):
-        self.bot.add_view(self.view)
-
-    async def cog_unload(self):
-        self.view.stop()
-
-    async def play(self,i,action,wager=0):
+    async def play(self,i,action,wager=0,expected=None,revision=None):
         await i.response.defer(ephemeral=True)
         economy=self.bot.get_cog("Economy")
         if economy is None or economy.db.pool is None or i.guild_id is None:
@@ -55,6 +55,7 @@ class Blackjack(commands.Cog):
                 await c.execute("""CREATE TABLE IF NOT EXISTS rc_blackjack (
                     guild_id BIGINT NOT NULL,user_id BIGINT NOT NULL,game_id TEXT NOT NULL,
                     wager BIGINT NOT NULL,state TEXT NOT NULL,PRIMARY KEY(guild_id,user_id))""")
+                await c.execute("SELECT pg_advisory_xact_lock(748291038)")
                 g,u=i.guild_id,i.user.id
                 await db.account(c,g,u)
                 row=await c.fetchrow("SELECT * FROM rc_blackjack WHERE guild_id=$1 AND user_id=$2 FOR UPDATE",g,u)
@@ -68,11 +69,14 @@ class Blackjack(commands.Cog):
                 else:
                     state=json.loads(row["state"])
                     game,wager=row["game_id"],row["wager"]
+                    if expected is not None and (expected!=game or revision!=state.get("revision",0)):
+                        raise EconomyError("These controls are outdated. Resume with /blackjack.")
                 p,d,cards=state["player"],state["dealer"],state["deck"]
                 natural=len(p)==2 and score(p)==21
                 dealer_natural=len(d)==2 and score(d)==21
                 if action=="hit" and row is not None and not natural and not dealer_natural:
                     p.append(cards.pop())
+                    state["revision"]=state.get("revision",0)+1
                 finished=natural or dealer_natural or score(p)>=21 or action=="stand"
                 if finished:
                     if not natural and not dealer_natural and score(p)<=21:
@@ -89,7 +93,7 @@ class Blackjack(commands.Cog):
                         payout=wager
                     else:
                         payout=0
-                    await db.change(c,g,u,game+":result","blackjack:result",payout)
+                    await db.payout(c,g,u,game+":result","blackjack:result",payout)
                     await c.execute("DELETE FROM rc_blackjack WHERE guild_id=$1 AND user_id=$2",g,u)
                     body=f"Player: {p} ({ps})\\nDealer: {d} ({ds})\\nReturn: {payout:,} RC"
                 else:
@@ -99,7 +103,7 @@ class Blackjack(commands.Cog):
                     body=f"Player: {p} ({score(p)})\\nDealer: {d[0]}, hidden\\nWager: {wager:,} RC"
         except EconomyError as exc:
             body=str(exc)
-        await i.followup.send(embed=discord.Embed(title="⭐ Blackjack",description=body.replace("\\n","\n"),color=0xFFD700),view=self.view if active else None,ephemeral=True)
+        await i.followup.send(embed=discord.Embed(title="⭐ Blackjack",description=body.replace("\\n","\n"),color=0xFFD700),view=Controls(self,game,i.user.id,state.get("revision",0)) if active else None,ephemeral=True)
 
     @app_commands.command(description="Start or resume blackjack with Hit and Stand")
     @app_commands.guild_only()
