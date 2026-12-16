@@ -1,5 +1,6 @@
 import time
 import discord
+from utils.embeds import branded_embed
 from discord import app_commands
 from discord.ext import commands
 import config
@@ -34,7 +35,7 @@ class EconomyAdmin(commands.Cog):
                 body=await action(db,c,i.guild_id)
         except EconomyError as exc:
             body=str(exc)
-        await i.followup.send(embed=discord.Embed(title="⭐ Economy Administration",description=body,color=0xFFD700),
+        await i.followup.send(embed=branded_embed(section="Economy", title="⭐ Economy Administration",description=body,color=0xFFD700),
                               ephemeral=True,allowed_mentions=discord.AllowedMentions.none())
 
     async def adjust(self,i,member,amount,mode,reason):
