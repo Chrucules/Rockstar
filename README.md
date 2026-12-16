@@ -1,0 +1,75 @@
+# ⭐ Rockstar
+
+A Discord bot with moderation, utilities, entertainment, and a server-scoped
+fictional economy. Rockstar Credits (RC) are in-bot points only: they are not
+real money, purchasable currency, or redeemable for anything of monetary value.
+
+## Project overview
+
+| Area | Commands and features |
+| --- | --- |
+| Economy | Wallet, bank, transfers, daily/weekly/work/beg/crime rewards, quests, transaction history, pending payout claims, leaderboard, net worth, profile, achievements |
+| Casino | Hit/stand blackjack, coinflip, dice, slots, rock-paper-scissors, RPS and coinflip duels, mines, poker, jackpot, game history, statistics and player limits |
+| Assets | Businesses, simulated stocks, shop, inventory, collectibles, gifting, trades and cosmetics |
+| Entertainment | 8-ball, would-you-rather, truth-or-dare, ship, number guessing, tic-tac-toe, connect four, hangman, Wordle-style guessing, trivia, quizzes, memes and fun-game stats |
+| Existing server tools | Moderation, autorole, welcome/leave, utilities, owner controls, safety backup/restore, eval, help |
+| Owner economy controls | Balance adjustments, account inspection, freeze, maintenance, game cancellation and read-only reconciliation |
+
+The interactive `/help` catalog is generated from loaded slash commands.
+The current release candidate registers 89 top-level commands/groups across
+25 cogs; command groups contain additional subcommands. No music/Lavalink,
+roulette, crash, baccarat, XP leveling, or ticket system is included.
+
+## Architecture
+
+```
+Discord slash commands / interactions
+        |
+bot.py (startup, command switch, errors)
+        |
+cogs/ (feature-specific commands and views)
+        |
+utils/ (transaction, game, permission and accounting logic)
+        |
+PostgreSQL (guild-scoped balances, ledger, games, assets, owner state)
+```
+
+- `bot.py` loads the economy connection first, then all other cogs, and syncs
+  commands only if every cog loads.
+- Account mutations, stakes and payouts use transactions and unique operation
+  IDs. Wallet overflow is retained for `/claimpayouts`.
+- `/economyadmin reconcile` reports unexplained ledger differences without
+  changing balances.
+- The existing `/safety` command saves its recovery snapshot in PostgreSQL
+  before modifying Discord. Failed restoration preserves the backup for retry.
+- `ROCKSTAR_SAFETY_DB_PATH` is an optional **legacy import** path. Active
+  SQLite snapshots are imported once per guild when present; the old file is
+  left untouched. If an old ephemeral file was lost, its original data cannot
+  be reconstructed automatically.
+- Session-based entertainment views may expire or reset after a restart.
+
+## Running locally
+
+Python 3.12 and PostgreSQL are used by the integration tests.
+
+1. Install dependencies: `python -m pip install -r requirements.txt`.
+2. Configure `DISCORD_TOKEN` and `DATABASE_URL` in your environment. Never
+   commit real credentials or use the live token/database for testing.
+3. Start the bot: `python bot.py`.
+
+For unit tests and disposable database integration tests, set
+`ROCKSTAR_TEST_DATABASE_URL` to an isolated test PostgreSQL instance and run:
+
+```sh
+python -m compileall -q bot.py cogs utils tests
+python -m unittest discover -s tests -v
+```
+
+Without a test database, database-backed tests are skipped, so an offline
+pass alone is not a full integration pass.
+
+## Deployment
+
+See [DEPLOYMENT.md](DEPLOYMENT.md) for staging, verification and production
+cutover. The development branch is `rockstar-v2`; keep the live Railway
+service on its existing branch until the owner approves the rollout.
