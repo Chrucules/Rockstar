@@ -43,7 +43,7 @@ class Cosmetics(commands.Cog):
         db=economy.db
         try:
             async with db.pool.acquire() as c,c.transaction():
-                await c.execute("SELECT pg_advisory_xact_lock(748291035)")
+                await c.execute("SELECT pg_advisory_xact_lock(748291042)")
                 await c.execute(SCHEMA)
                 result=await action(db,c,i.guild_id,i.user.id)
             # Discord role operations happen after the database transaction.
@@ -146,3 +146,4 @@ class Cosmetics(commands.Cog):
 
 async def setup(bot):
     await bot.add_cog(Cosmetics(bot))
+
