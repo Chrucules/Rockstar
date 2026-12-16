@@ -71,8 +71,8 @@ class Utility(commands.Cog):
             (
                 f"👤 User: {user.mention}\n"
                 f"🆔 ID: `{user.id}`\n"
-                f"📅 Created: <t:{int(user.created_at.timestamp())}:F>\n"
-                f"📥 Joined: <t:{int(user.joined_at.timestamp())}:F>"
+                f"📅 Created: <t:{int(user.created_at.timestamp())}:F>\n" +
+                (f"📥 Joined: <t:{int(user.joined_at.timestamp())}:F>" if getattr(user, "joined_at", None) else "📥 Joined: Unknown")
             )
         )
 
