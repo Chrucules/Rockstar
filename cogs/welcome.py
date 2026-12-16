@@ -31,7 +31,7 @@ class Welcome(commands.Cog):
             JOIN_CHANNEL_ID
         )
 
-        if channel is None:
+        if channel is None or channel.guild.id != member.guild.id:
             return
 
 
@@ -80,7 +80,7 @@ class Welcome(commands.Cog):
             LEAVE_CHANNEL_ID
         )
 
-        if channel is None:
+        if channel is None or channel.guild.id != member.guild.id:
             return
 
 
