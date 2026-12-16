@@ -68,5 +68,18 @@ def distribute_pots(contributions, rankings, seat_order):
         share,remainder=divmod(pot,len(winners))
         for i,p in enumerate(winners):
             payouts[p]+=share+int(i<remainder)
-    assert sum(payouts.values())==sum(contributions.values())
+    if sum(payouts.values())!=sum(contributions.values()):
+        raise ValueError("Side-pot conservation check failed")
     return payouts
+
+
+
+def validate_chips(state,buyin):
+    """Assert no chip creation/loss while a hand is in play."""
+    players=set(state["players"])
+    if len(players)!=len(state["players"]) or any(set(state[k])!=players for k in ("stacks","bets","contributions")):
+        raise ValueError("Invalid poker player state")
+    for p in players:
+        stack,bet,contributed=(state[k][p] for k in ("stacks","bets","contributions"))
+        if any(type(n) is not int or n<0 for n in (stack,bet,contributed)) or bet>contributed or stack+contributed!=buyin:
+            raise ValueError("Poker chip conservation check failed")
