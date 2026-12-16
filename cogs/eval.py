@@ -56,14 +56,14 @@ class Eval(commands.Cog):
                 text = text[:1900] + "..."
 
             await interaction.response.send_message(
-                embed=success(f"```py\n{text}\n```")
+                embed=success(f"```py\n{text}\n```"), ephemeral=True
             )
 
         except Exception:
             await interaction.response.send_message(
                 embed=error(
                     f"```py\n{traceback.format_exc()[:1900]}\n```"
-                )
+                ), ephemeral=True
             )
 
 
