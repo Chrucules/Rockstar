@@ -5,18 +5,32 @@ from discord import app_commands
 from discord.ext import commands
 from utils.database import EconomyError
 
+class MineBoard(discord.ui.View):
+    def __init__(self,cog,owner,game,revealed):
+        super().__init__(timeout=180)
+        for tile in range(1,26):
+            button=discord.ui.Button(label=str(tile) if tile not in revealed else "💎",style=discord.ButtonStyle.secondary if tile not in revealed else discord.ButtonStyle.success,disabled=tile in revealed,row=(tile-1)//5,custom_id=f"rc:mines:{game}:{len(revealed)}:{tile}")
+            async def callback(i,tile=tile):
+                if i.user.id!=owner:
+                    await i.response.send_message("Not your game.",ephemeral=True)
+                    return
+                await cog.reveal_tile(i,tile,game,len(revealed))
+            button.callback=callback
+            self.add_item(button)
+
 class Mines(commands.Cog):
     mines=app_commands.Group(name="mines",description="Play fictional credit mines",guild_only=True)
     def __init__(self,bot):
         self.bot=bot
 
-    async def run(self,i,action):
+    async def run(self,i,action,expected=None,revision=None):
         await i.response.defer(ephemeral=True)
         economy=self.bot.get_cog("Economy")
         if economy is None or economy.db.pool is None:
             await i.followup.send("Economy unavailable.",ephemeral=True)
             return
         db=economy.db
+        view=None
         try:
             async with db.pool.acquire() as c,c.transaction():
                 await c.execute("SELECT pg_advisory_xact_lock(748291035)")
@@ -27,10 +41,15 @@ class Mines(commands.Cog):
                 g,u=i.guild_id,i.user.id
                 await db.account(c,g,u)
                 row=await c.fetchrow("SELECT * FROM rc_mines WHERE guild_id=$1 AND user_id=$2 FOR UPDATE",g,u)
+                if expected is not None and (not row or row["game_id"]!=expected or len(row["revealed"])!=revision):
+                    raise EconomyError("Outdated board. Use /mines board.")
                 body=await action(db,c,g,u,row)
+                current=await c.fetchrow("SELECT game_id,revealed FROM rc_mines WHERE guild_id=$1 AND user_id=$2",g,u)
+                if current:
+                    view=MineBoard(self,u,current["game_id"],current["revealed"])
         except EconomyError as exc:
             body=str(exc)
-        await i.followup.send(embed=discord.Embed(title="⭐ Mines",description=body,color=0xFFD700),ephemeral=True)
+        await i.followup.send(embed=discord.Embed(title="⭐ Mines",description=body,color=0xFFD700),view=view,ephemeral=True)
 
     def payout(self,row,revealed):
         n=len(revealed)
@@ -53,24 +72,27 @@ class Mines(commands.Cog):
 
     @mines.command(name="reveal",description="Reveal one numbered tile")
     async def reveal(self,interaction:discord.Interaction,tile:app_commands.Range[int,1,25]):
+        await self.reveal_tile(interaction,tile)
+
+    async def reveal_tile(self,interaction,tile,expected=None,revision=None):
         async def action(db,c,g,u,row):
             if not row:
                 raise EconomyError("No active game.")
             if tile in row["revealed"]:
                 raise EconomyError("Already revealed.")
             if tile in row["bombs"]:
-                await db.change(c,g,u,row["game_id"]+":result","mines:result",0)
+                await db.payout(c,g,u,row["game_id"]+":result","mines:result",0)
                 await c.execute("DELETE FROM rc_mines WHERE guild_id=$1 AND user_id=$2",g,u)
                 return "💥 Mine hit. Wager lost."
             revealed=row["revealed"]+[tile]
             payout=self.payout(row,revealed)
             if len(revealed)==25-len(row["bombs"]):
-                await db.change(c,g,u,row["game_id"]+":result","mines:result",payout)
+                await db.payout(c,g,u,row["game_id"]+":result","mines:result",payout)
                 await c.execute("DELETE FROM rc_mines WHERE guild_id=$1 AND user_id=$2",g,u)
                 return f"All safe tiles found! Return: {payout:,} RC."
             await c.execute("UPDATE rc_mines SET revealed=$3 WHERE guild_id=$1 AND user_id=$2",g,u,revealed)
             return self.board(revealed)+f"\nCashout: {payout:,} RC."
-        await self.run(interaction,action)
+        await self.run(interaction,action,expected,revision)
 
     @mines.command(name="cashout",description="Collect the current mines return")
     async def cashout(self,interaction:discord.Interaction):
@@ -78,7 +100,7 @@ class Mines(commands.Cog):
             if not row:
                 raise EconomyError("No active game.")
             payout=self.payout(row,row["revealed"])
-            await db.change(c,g,u,row["game_id"]+":result","mines:result",payout)
+            await db.payout(c,g,u,row["game_id"]+":result","mines:result",payout)
             await c.execute("DELETE FROM rc_mines WHERE guild_id=$1 AND user_id=$2",g,u)
             return f"Cashed out {payout:,} RC."
         await self.run(interaction,action)
