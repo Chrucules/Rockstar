@@ -1,9 +1,24 @@
 """Settled wager outcomes; keep cash flows, refunds and completed results distinct."""
 
-# Operation IDs are stable in instant games, blackjack, mines, RPS
-# and coinflip duels. Canceled stakes never match a result ID.
-LEDGER_OUTCOMES = """
-SELECT split_part(s.kind,':',1) AS game,-s.wallet_delta AS stake,
+# Legacy and current duel entries share the same ledger kinds as solo
+# games. Distinguish them by their durable operation ID, without rewriting
+# old ledger rows or the shared wager-limit accounting.
+def game_case(alias):
+    return f"""CASE
+        WHEN {alias}.kind LIKE 'coinflip:%' AND {alias}.operation_id LIKE 'coinflip:%' THEN 'coinflipduel'
+        WHEN {alias}.kind LIKE 'rps:%' AND ({alias}.operation_id LIKE 'rps:%'
+          OR {alias}.operation_id LIKE 'admincancel:rps:%') THEN 'rpsduel'
+        ELSE split_part({alias}.kind,':',1)
+        END"""
+
+
+def display_game(game):
+    return {"rps":"RPS","rpsduel":"RPS Duel","coinflipduel":"Coinflip Duel"}.get(game,game.title())
+
+
+# Canceled stakes never match a result ID.
+LEDGER_OUTCOMES = f"""
+SELECT {game_case('s')} AS game,-s.wallet_delta AS stake,
        coalesce(t.amount,r.wallet_delta+coalesce(p.amount,0)) AS returned,
        r.created_at AS ended_at
 FROM rc_ledger s JOIN rc_ledger r ON r.guild_id=s.guild_id AND r.user_id=s.user_id
@@ -57,7 +72,7 @@ async def recent_outcomes(c,g,u,limit=10):
         SELECT game,stake,returned,ended_at FROM outcomes ORDER BY ended_at DESC NULLS LAST,game LIMIT $3""",g,u,limit)
 
 async def credit_flows(c,g,u):
-    return await c.fetch("""SELECT split_part(l.kind,':',1) AS game,
+    return await c.fetch(f"""SELECT {game_case('l')} AS game,
         sum(greatest(-l.wallet_delta,0)) AS stakes,
         sum(greatest(coalesce(t.amount,l.wallet_delta+coalesce(p.amount,0)),0)) AS returns,
         sum(CASE WHEN l.kind LIKE '%:refund' OR l.operation_id LIKE 'rps:%:refund:%'
