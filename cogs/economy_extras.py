@@ -8,29 +8,64 @@ class EconomyExtras(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
 
-    @app_commands.command(description="View the richest Rockstar players in this server")
+    async def valuations(self,c,g):
+        from cogs.businesses import CATALOG
+        from cogs.shop import ITEMS
+        from cogs.stocks import prices
+        await c.execute("SELECT pg_advisory_xact_lock(748291032)")
+        await c.execute("SELECT pg_advisory_xact_lock(748291033)")
+        await c.execute("SELECT pg_advisory_xact_lock(748291034)")
+        rows=await c.fetch("SELECT user_id,wallet,bank FROM rc_accounts WHERE guild_id=$1",g)
+        values={r["user_id"]:{"Wallet":r["wallet"],"Bank":r["bank"],"Businesses":0,"Shares":0,"Inventory":0,"Reserved payouts":0} for r in rows}
+        for r in await c.fetch("SELECT user_id,sum(amount) AS total FROM rc_pending_payouts WHERE guild_id=$1 GROUP BY user_id",g):
+            if r["user_id"] in values:
+                values[r["user_id"]]["Reserved payouts"]=int(r["total"])
+        if await c.fetchval("SELECT to_regclass('rc_businesses') IS NOT NULL"):
+            await c.execute("ALTER TABLE rc_businesses ADD COLUMN IF NOT EXISTS level INTEGER NOT NULL DEFAULT 1")
+            for r in await c.fetch("SELECT user_id,kind,level FROM rc_businesses WHERE guild_id=$1",g):
+                if r["user_id"] in values and r["kind"] in CATALOG:
+                    p=CATALOG[r["kind"]][0]
+                    values[r["user_id"]]["Businesses"]+=(p+sum(p*n//2 for n in range(1,r["level"])))//2
+        if await c.fetchval("SELECT to_regclass('rc_inventory') IS NOT NULL"):
+            for r in await c.fetch("SELECT user_id,item,quantity FROM rc_inventory WHERE guild_id=$1",g):
+                if r["user_id"] in values and r["item"] in ITEMS:
+                    values[r["user_id"]]["Inventory"]+=r["quantity"]*(ITEMS[r["item"]]//2)
+        if await c.fetchval("SELECT to_regclass('rc_shares') IS NOT NULL"):
+            e=await c.fetchval("SELECT floor(extract(epoch FROM now())/3600)::bigint")
+            q=await prices(c,e)
+            for r in await c.fetch("SELECT user_id,ticker,quantity FROM rc_shares WHERE guild_id=$1",g):
+                if r["user_id"] in values:
+                    values[r["user_id"]]["Shares"]+=r["quantity"]*q.get((r["ticker"],e),0)
+        return values
+
+    @app_commands.command(description="View the richest players by estimated asset value")
     @app_commands.guild_only()
-    async def leaderboard(self, interaction: discord.Interaction):
+    async def leaderboard(self,interaction:discord.Interaction):
         await interaction.response.defer()
-        economy = self.bot.get_cog("Economy")
+        economy=self.bot.get_cog("Economy")
         if economy is None or economy.db.pool is None:
             await interaction.followup.send(embed=error("Economy unavailable."))
             return
-        async with economy.db.pool.acquire() as conn:
-            rows = await conn.fetch("SELECT user_id,wallet+bank AS total FROM rc_accounts WHERE guild_id=$1 ORDER BY total DESC,user_id LIMIT 10", interaction.guild_id)
-        body = "\n".join(f"{i}. <@{r['user_id']}> — {r['total']:,} RC" for i,r in enumerate(rows,1))
-        await interaction.followup.send(embed=create_embed("Leaderboard",body or "No accounts yet."), allowed_mentions=discord.AllowedMentions.none())
+        async with economy.db.pool.acquire() as c,c.transaction(isolation="repeatable_read"):
+            values=await self.valuations(c,interaction.guild_id)
+        ranked=sorted(((u,sum(v.values())) for u,v in values.items()),key=lambda x:(-x[1],x[0]))[:10]
+        body="\n".join(f"{i}. <@{u}> — {n:,} RC" for i,(u,n) in enumerate(ranked,1))
+        await interaction.followup.send(embed=create_embed("Asset leaderboard",body or "No accounts yet."),allowed_mentions=discord.AllowedMentions.none())
 
-    @app_commands.command(description="View your wallet and bank net worth")
+    @app_commands.command(description="View estimated net worth including owned assets")
     @app_commands.guild_only()
-    async def networth(self, interaction: discord.Interaction):
-        economy = self.bot.get_cog("Economy")
-        if economy is None or economy.db.pool is None:
-            await interaction.response.send_message(embed=error("Economy unavailable."),ephemeral=True)
-            return
+    async def networth(self,interaction:discord.Interaction):
         await interaction.response.defer(ephemeral=True)
-        row = await economy.db.balance(interaction.guild_id,interaction.user.id)
-        await interaction.followup.send(embed=create_embed("Net worth",f"**{row['wallet']+row['bank']:,} RC** in wallet and bank."),ephemeral=True)
+        economy=self.bot.get_cog("Economy")
+        if economy is None or economy.db.pool is None:
+            await interaction.followup.send(embed=error("Economy unavailable."),ephemeral=True)
+            return
+        await economy.db.balance(interaction.guild_id,interaction.user.id)
+        async with economy.db.pool.acquire() as c,c.transaction(isolation="repeatable_read"):
+            values=await self.valuations(c,interaction.guild_id)
+        v=values[interaction.user.id]
+        body="\n".join(f"{k}: {n:,} RC" for k,n in v.items())+f"\n\n**Estimated net worth: {sum(v.values()):,} RC**\nBusinesses and items use resale value. Shares use current quotes. Active game stakes and uncollected business income are excluded."
+        await interaction.followup.send(embed=create_embed("Net worth",body),ephemeral=True)
 
     async def casino_rows(self,interaction):
         economy=self.bot.get_cog("Economy")
