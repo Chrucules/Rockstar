@@ -1,6 +1,9 @@
 import discord
 from discord.ext import commands
 import asyncio
+import logging
+import time
+from collections import OrderedDict
 from datetime import timedelta
 
 from utils.embeds import success, error, create_embed
@@ -10,116 +13,106 @@ from utils.permissions import can_target
 class Moderation(commands.Cog):
 
     def __init__(self, bot):
-        self.bot = bot
-        self.autorole = None
-        self.ragebait_users = set()
-        self.deleted_messages = {}
-        self.edited_messages = {}
+        self.bot=bot
+        self.ragebait_tasks={}
+        self.deleted_messages=OrderedDict()
+        self.edited_messages=OrderedDict()
 
+    async def cog_load(self):
+        economy=self.bot.get_cog("Economy")
+        async with economy.db.pool.acquire() as c:
+            await c.execute("""CREATE TABLE IF NOT EXISTS rc_autoroles (
+                guild_id BIGINT PRIMARY KEY,role_id BIGINT NOT NULL)""")
 
-    # ==========================
-    # MESSAGE TRACKING
-    # ==========================
+    def cog_unload(self):
+        for task in self.ragebait_tasks.values():
+            task.cancel()
+        self.ragebait_tasks.clear()
+
+    def remember(self, cache, key, value):
+        # Limit transient snipe storage to recent messages and bounded size.
+        now=time.monotonic()
+        while cache and next(iter(cache.values()))[0]+900<=now:
+            cache.popitem(last=False)
+        cache[key]=(now,value)
+        cache.move_to_end(key)
+        while len(cache)>1000:
+            cache.popitem(last=False)
+
+    def recall(self, cache, key):
+        entry=cache.get(key)
+        if entry is None:
+            return None
+        if time.monotonic()-entry[0]>=900:
+            cache.pop(key,None)
+            return None
+        return entry[1]
 
     @commands.Cog.listener()
-    async def on_message_delete(self, message):
-
-        if message.author.bot:
+    async def on_message_delete(self,message):
+        if message.guild is None or message.author.bot:
             return
-
-        self.deleted_messages[message.channel.id] = message
-
+        self.remember(self.deleted_messages,(message.guild.id,message.channel.id),(message.author.id,message.content))
 
     @commands.Cog.listener()
-    async def on_message_edit(self, before, after):
-
-        if before.author.bot:
+    async def on_message_edit(self,before,after):
+        if before.guild is None or before.author.bot or before.content==after.content:
             return
-
-        self.edited_messages[before.channel.id] = (
-            before,
-            after
-        )
-
+        self.remember(self.edited_messages,(before.guild.id,before.channel.id),(before.content,after.content))
 
     @commands.Cog.listener()
-    async def on_message(self, message):
-
-        if message.author.bot:
+    async def on_message(self,message):
+        if message.guild is None or message.author.bot:
             return
-
-        # Ragebait deletes messages silently
-        if message.author.id in self.ragebait_users:
-
+        task=self.ragebait_tasks.get((message.guild.id,message.author.id))
+        if task and not task.done():
             try:
                 await message.delete()
-
-            except:
+            except discord.HTTPException:
                 pass
 
-
-    # ==========================
-    # AUTOROLE
-    # ==========================
+    @staticmethod
+    def assignable_role(guild,role):
+        if role is None or guild.me is None or not guild.me.guild_permissions.manage_roles:
+            return False
+        if role.is_default() or role.managed or role>=guild.me.top_role:
+            return False
+        return not any(getattr(role.permissions,key,False) for key in
+                       ("administrator","manage_roles","manage_guild","ban_members","kick_members","moderate_members","manage_channels","manage_webhooks"))
 
     @commands.Cog.listener()
-    async def on_member_join(self, member):
-
-        if self.autorole:
-
-            role = member.guild.get_role(
-                self.autorole
-            )
-
-            if role:
-                await member.add_roles(role)
-
-
+    async def on_member_join(self,member):
+        try:
+            economy=self.bot.get_cog("Economy")
+            async with economy.db.pool.acquire() as c:
+                role_id=await c.fetchval("SELECT role_id FROM rc_autoroles WHERE guild_id=$1",member.guild.id)
+            role=member.guild.get_role(role_id) if role_id else None
+            if self.assignable_role(member.guild,role):
+                await member.add_roles(role,reason="Rockstar autorole")
+        except Exception:
+            logging.getLogger(__name__).exception("Autorole assignment failed")
 
     @discord.app_commands.guild_only()
-    @discord.app_commands.command(
-        name="autorole",
-        description="Set the automatic join role"
-    )
+    @discord.app_commands.command(name="autorole",description="Set the automatic join role")
     @discord.app_commands.checks.has_permissions(manage_roles=True)
-    async def autorole(
-        self,
-        interaction,
-        role: discord.Role
-    ):
-
-        if role.is_default() or role.managed or role >= interaction.guild.me.top_role or (interaction.user.id != interaction.guild.owner_id and role >= interaction.user.top_role) or role.permissions.administrator or role.permissions.manage_roles or role.permissions.manage_guild or role.permissions.ban_members or role.permissions.kick_members:
-            await interaction.response.send_message(embed=error("This role cannot be assigned automatically."), ephemeral=True)
+    async def autorole(self,interaction,role:discord.Role):
+        if not self.assignable_role(interaction.guild,role) or (interaction.user.id!=interaction.guild.owner_id and role>=interaction.user.top_role):
+            await interaction.response.send_message(embed=error("This role cannot be assigned automatically."),ephemeral=True)
             return
-        self.autorole = role.id
-
-        await interaction.response.send_message(
-            embed=success(
-                f"Autorole set to {role.mention}"
-            )
-        )
-
-
+        await interaction.response.defer(ephemeral=True)
+        async with self.bot.get_cog("Economy").db.pool.acquire() as c:
+            await c.execute("""INSERT INTO rc_autoroles VALUES($1,$2)
+                ON CONFLICT(guild_id) DO UPDATE SET role_id=EXCLUDED.role_id""",interaction.guild_id,role.id)
+        await interaction.followup.send(embed=success(f"Autorole set to {role.mention}."),ephemeral=True)
 
     @discord.app_commands.guild_only()
-    @discord.app_commands.command(
-        name="removeautorole",
-        description="Remove automatic role"
-    )
+    @discord.app_commands.command(name="removeautorole",description="Remove automatic role")
     @discord.app_commands.checks.has_permissions(manage_roles=True)
-    async def removeautorole(
-        self,
-        interaction
-    ):
-
-        self.autorole = None
-
-        await interaction.response.send_message(
-            embed=success(
-                "Autorole removed."
-            )
-        )
-
+    async def removeautorole(self,interaction):
+        await interaction.response.defer(ephemeral=True)
+        async with self.bot.get_cog("Economy").db.pool.acquire() as c:
+            await c.execute("DELETE FROM rc_autoroles WHERE guild_id=$1",interaction.guild_id)
+        await interaction.followup.send(embed=success("Autorole removed."),ephemeral=True)
 
 
     # ==========================
@@ -328,18 +321,16 @@ class Moderation(commands.Cog):
         user_id: str
     ):
 
-        user = await self.bot.fetch_user(
-            int(user_id)
-        )
-
-        await interaction.guild.unban(
-            user
-        )
+        if not user_id.isascii() or not user_id.isdecimal() or len(user_id)>19 or not 0<int(user_id)<2**63:
+            await interaction.response.send_message(embed=error("Invalid Discord user ID."),ephemeral=True)
+            return
+        user = discord.Object(id=int(user_id))
+        await interaction.guild.unban(user)
 
 
         await interaction.response.send_message(
             embed=success(
-                f"{user} unbanned."
+                f"User {user_id} unbanned."
             )
         )
 
@@ -434,6 +425,13 @@ class Moderation(commands.Cog):
         gif_url: str = None
     ):
 
+        perms=channel.permissions_for(interaction.user)
+        if not (perms.view_channel and perms.send_messages and perms.manage_messages):
+            await interaction.response.send_message(embed=error("You cannot send embeds to that channel."),ephemeral=True)
+            return
+        if len(title)>220 or len(description)>4096:
+            await interaction.response.send_message(embed=error("Title or description is too long."),ephemeral=True)
+            return
         embed = create_embed(
             title,
             description,
@@ -460,99 +458,57 @@ class Moderation(commands.Cog):
     # ==========================
 
 
-    @discord.app_commands.guild_only()
-    @discord.app_commands.command(
-        name="ragebait",
-        description="Silently ragebait a user"
-    )
-    @discord.app_commands.checks.has_permissions(moderate_members=True)
-    async def ragebait(
-        self,
-        interaction,
-        user: discord.Member
-    ):
-
-        allowed, msg = can_target(
-            interaction.user,
-            user
-        )
-
-        if not allowed:
-
-            await interaction.response.send_message(
-                embed=error(msg),
-                ephemeral=True
-            )
-
-            return
-
-
-        self.ragebait_users.add(
-            user.id
-        )
-
-
-        await interaction.response.send_message(
-            embed=success(
-                "Ragebait enabled silently."
-            ),
-            ephemeral=True
-        )
-
-
-        while user.id in self.ragebait_users:
-
-            try:
-
-                await user.timeout(
-                    timedelta(seconds=5)
-                )
-
-                await asyncio.sleep(5)
-
-                await user.timeout(None)
-
-                await asyncio.sleep(5)
-
-
-            except:
-
-                break
-
-
+    async def ragebait_loop(self,guild,user_id,moderator_id):
+        key=(guild.id,user_id)
+        try:
+            while True:
+                member=guild.get_member(user_id)
+                moderator=guild.get_member(moderator_id)
+                if member is None or moderator is None or not moderator.guild_permissions.moderate_members:
+                    return
+                allowed,_=can_target(moderator,member)
+                if not allowed:
+                    return
+                # Never clear or shorten an independently applied normal mute.
+                if not member.is_timed_out():
+                    await member.timeout(timedelta(seconds=5),reason="Rockstar ragebait")
+                await asyncio.sleep(10)
+        except discord.HTTPException:
+            logging.getLogger(__name__).warning("Ragebait task stopped: Discord refused timeout")
+        finally:
+            if self.ragebait_tasks.get(key) is asyncio.current_task():
+                self.ragebait_tasks.pop(key,None)
 
     @discord.app_commands.guild_only()
-    @discord.app_commands.command(
-        name="unragebait",
-        description="Disable ragebait"
-    )
+    @discord.app_commands.command(name="ragebait",description="Silently ragebait a user")
     @discord.app_commands.checks.has_permissions(moderate_members=True)
-    async def unragebait(
-        self,
-        interaction,
-        user: discord.Member
-    ):
-
-        allowed, msg = can_target(interaction.user, user)
+    async def ragebait(self,interaction,user:discord.Member):
+        allowed,msg=can_target(interaction.user,user)
         if not allowed:
-            await interaction.response.send_message(embed=error(msg), ephemeral=True)
+            await interaction.response.send_message(embed=error(msg),ephemeral=True)
             return
-        if user.id not in self.ragebait_users:
-            await interaction.response.send_message(embed=error("Ragebait is not active."), ephemeral=True)
+        key=(interaction.guild_id,user.id)
+        if key in self.ragebait_tasks:
+            await interaction.response.send_message(embed=error("Ragebait is already active."),ephemeral=True)
             return
-        self.ragebait_users.discard(user.id)
+        self.ragebait_tasks[key]=asyncio.create_task(self.ragebait_loop(interaction.guild,user.id,interaction.user.id))
+        await interaction.response.send_message(embed=success("Ragebait enabled silently."),ephemeral=True)
 
-
-        await user.timeout(None)
-
-
-        await interaction.response.send_message(
-            embed=success(
-                "Ragebait disabled."
-            ),
-            ephemeral=True
-        )
-
+    @discord.app_commands.guild_only()
+    @discord.app_commands.command(name="unragebait",description="Disable ragebait")
+    @discord.app_commands.checks.has_permissions(moderate_members=True)
+    async def unragebait(self,interaction,user:discord.Member):
+        allowed,msg=can_target(interaction.user,user)
+        if not allowed:
+            await interaction.response.send_message(embed=error(msg),ephemeral=True)
+            return
+        task=self.ragebait_tasks.pop((interaction.guild_id,user.id),None)
+        if task is None:
+            await interaction.response.send_message(embed=error("Ragebait is not active."),ephemeral=True)
+            return
+        task.cancel()
+        # The brief timeout expires naturally; do not remove normal mutes.
+        await interaction.response.send_message(embed=success("Ragebait disabled. Any five-second timeout will expire naturally."),ephemeral=True)
 
 
     # ==========================
@@ -573,7 +529,8 @@ class Moderation(commands.Cog):
         text = ""
 
         for channel in interaction.guild.channels:
-
+            if not channel.permissions_for(interaction.user).view_channel:
+                continue
             text += (
                 f"{channel.mention} "
                 f"`{channel.id}`\n"
@@ -599,9 +556,7 @@ class Moderation(commands.Cog):
         interaction
     ):
 
-        message = self.deleted_messages.get(
-            interaction.channel.id
-        )
+        message = self.recall(self.deleted_messages,(interaction.guild_id,interaction.channel.id))
 
         if not message:
 
@@ -618,8 +573,8 @@ class Moderation(commands.Cog):
         await interaction.response.send_message(
             embed=create_embed(
                 "Deleted Message",
-                f"{message.author.mention}\n\n{message.content}"
-            )
+                f"<@{message[0]}>\n\n{message[1][:3900] or '(No text content)'}"
+            ),allowed_mentions=discord.AllowedMentions.none()
         )
 
 
@@ -634,9 +589,7 @@ class Moderation(commands.Cog):
         interaction
     ):
 
-        data = self.edited_messages.get(
-            interaction.channel.id
-        )
+        data = self.recall(self.edited_messages,(interaction.guild_id,interaction.channel.id))
 
         if not data:
 
@@ -657,10 +610,10 @@ class Moderation(commands.Cog):
             embed=create_embed(
                 "Edited Message",
                 (
-                    f"Before:\n{before.content}\n\n"
-                    f"After:\n{after.content}"
+                    f"Before:\n{before[:1950]}\n\n"
+                    f"After:\n{after[:1950]}"
                 )
-            )
+            ),allowed_mentions=discord.AllowedMentions.none()
         )
 
 
