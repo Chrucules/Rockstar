@@ -245,7 +245,7 @@ class FunGames(commands.Cog):
         economy=self.bot.get_cog("Economy")
         if economy and economy.db.pool:
             async with economy.db.pool.acquire() as c,c.transaction():
-                await c.execute("SELECT pg_advisory_xact_lock(748291037)")
+                await c.execute("SELECT pg_advisory_xact_lock(748291043)")
                 await c.execute(SCHEMA)
 
     async def record(self,g,game_id,game,outcomes):
