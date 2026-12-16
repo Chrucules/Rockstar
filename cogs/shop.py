@@ -71,5 +71,31 @@ class Shop(commands.Cog):
         p=ITEMS[item.value]
         await interaction.response.send_message(f"{item.value}: purchase {p:,} RC; resale {p//2:,} RC.",ephemeral=True)
 
+    @app_commands.command(description="Gift one fictional item to another member")
+    @app_commands.guild_only()
+    @app_commands.choices(item=[app_commands.Choice(name=k,value=k) for k in ITEMS])
+    async def gift(self,interaction:discord.Interaction,member:discord.Member,item:app_commands.Choice[str]):
+        async def action(db,c,g,u):
+            if member.bot or member.id==u:
+                raise EconomyError("Choose another human member.")
+            k=item.value
+            await db.change(c,g,u,str(interaction.id),"gift:send",0)
+            row=await c.fetchval("UPDATE rc_inventory SET quantity=quantity-1 WHERE guild_id=$1 AND user_id=$2 AND item=$3 AND quantity>0 RETURNING quantity",g,u,k)
+            if row is None:
+                raise EconomyError("You do not own this item.")
+            await c.execute("""INSERT INTO rc_inventory VALUES($1,$2,$3,1)
+                ON CONFLICT(guild_id,user_id,item) DO UPDATE SET quantity=rc_inventory.quantity+1""",g,member.id,k)
+            return f"Gifted {k} to {member.display_name}."
+        await self.run(interaction,action)
+
+    @app_commands.command(description="View your luxury collection progress")
+    @app_commands.guild_only()
+    async def collection(self,interaction:discord.Interaction):
+        async def action(db,c,g,u):
+            rows=await c.fetch("SELECT item FROM rc_inventory WHERE guild_id=$1 AND user_id=$2 AND quantity>0",g,u)
+            owned={r["item"] for r in rows}
+            return f"Collected {len(owned.intersection(ITEMS))}/{len(ITEMS)} items.\n"+"\n".join(("✓ " if k in owned else "○ ")+k for k in ITEMS)
+        await self.run(interaction,action)
+
 async def setup(bot):
     await bot.add_cog(Shop(bot))
