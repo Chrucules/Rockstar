@@ -50,10 +50,14 @@ class Jackpot(commands.Cog):
             async with db.pool.acquire() as c,c.transaction():
                 await self.schema(c)
                 row=await c.fetchrow("SELECT * FROM rc_jackpot_rounds WHERE guild_id=$1 AND NOT settled FOR UPDATE",i.guild_id)
-                if row and await c.fetchval("SELECT expires<=now() FROM rc_jackpot_rounds WHERE id=$1",row["id"]):
+                if row and await c.fetchval("SELECT expires<=clock_timestamp() FROM rc_jackpot_rounds WHERE id=$1",row["id"]):
                     await self.settle(db,c,row)
                     row=None
-                body=await action(db,c,row)
+                try:
+                    async with c.transaction():
+                        body=await action(db,c,row)
+                except EconomyError as exc:
+                    body=str(exc)
         except EconomyError as exc:
             body=str(exc)
         await i.followup.send(embed=discord.Embed(title="⭐ Jackpot",description=body,color=0xFFD700),ephemeral=True)
@@ -122,3 +126,4 @@ class Jackpot(commands.Cog):
 
 async def setup(bot):
     await bot.add_cog(Jackpot(bot))
+
