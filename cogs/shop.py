@@ -3,6 +3,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from utils.database import EconomyError
+from utils.progression import record_assets
 
 # Existing prices and SKUs remain unchanged.
 ITEMS = {"ring": 5000, "watch": 15000, "motorcycle": 50000,
@@ -142,6 +143,7 @@ class Shop(commands.Cog):
                 await c.execute("INSERT INTO rc_collectibles(guild_id,item,serial,owner_id) VALUES($1,$2,$3,$4)",g,k,serial,u)
             else:
                 await add_regular(c,g,u,k)
+                await record_assets(c,g,u,"collector")
             return f"Purchased **{item_label(k,serial)}** for {PRICE[k]:,} RC."
         await self.run(interaction,action)
 
@@ -201,6 +203,8 @@ class Shop(commands.Cog):
             await db.change(c,g,u,str(interaction.id)+":out","gift:send",0)
             await db.change(c,g,member.id,str(interaction.id)+":in","gift:receive",0)
             await move_item(c,g,u,member.id,k,serial)
+            if not serial:
+                await record_assets(c,g,member.id,"collector")
             return f"Gifted **{item_label(k,serial)}** to {member.display_name}."
         await self.run(interaction,action)
 
@@ -280,6 +284,8 @@ class Shop(commands.Cog):
             await move_item(c,g,seller,u,r["item"],r["serial"])
             await db.change(c,g,u,f"trade:{oid}:pay","trade:pay",-price)
             await db.payout(c,g,seller,f"trade:{oid}:receive","trade:receive",price)
+            if not r["serial"]:
+                await record_assets(c,g,u,"collector")
             return f"Trade complete: **{item_label(r['item'],r['serial'])}** for **{price:,} RC**."
         await self.run(interaction,action)
 
@@ -303,3 +309,4 @@ class Shop(commands.Cog):
 
 async def setup(bot):
     await bot.add_cog(Shop(bot))
+
