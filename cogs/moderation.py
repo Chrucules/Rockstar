@@ -76,17 +76,21 @@ class Moderation(commands.Cog):
 
 
 
+    @discord.app_commands.guild_only()
     @discord.app_commands.command(
         name="autorole",
         description="Set the automatic join role"
     )
-    @commands.has_permissions(manage_roles=True)
+    @discord.app_commands.checks.has_permissions(manage_roles=True)
     async def autorole(
         self,
         interaction,
         role: discord.Role
     ):
 
+        if role.is_default() or role.managed or role >= interaction.guild.me.top_role or (interaction.user.id != interaction.guild.owner_id and role >= interaction.user.top_role) or role.permissions.administrator or role.permissions.manage_roles or role.permissions.manage_guild or role.permissions.ban_members or role.permissions.kick_members:
+            await interaction.response.send_message(embed=error("This role cannot be assigned automatically."), ephemeral=True)
+            return
         self.autorole = role.id
 
         await interaction.response.send_message(
@@ -97,11 +101,12 @@ class Moderation(commands.Cog):
 
 
 
+    @discord.app_commands.guild_only()
     @discord.app_commands.command(
         name="removeautorole",
         description="Remove automatic role"
     )
-    @commands.has_permissions(manage_roles=True)
+    @discord.app_commands.checks.has_permissions(manage_roles=True)
     async def removeautorole(
         self,
         interaction
@@ -122,17 +127,21 @@ class Moderation(commands.Cog):
     # ==========================
 
 
+    @discord.app_commands.guild_only()
     @discord.app_commands.command(
         name="purge",
         description="Delete messages"
     )
-    @commands.has_permissions(manage_messages=True)
+    @discord.app_commands.checks.has_permissions(manage_messages=True)
     async def purge(
         self,
         interaction,
         amount: int
     ):
 
+        if not 1 <= amount <= 100:
+            await interaction.response.send_message(embed=error("Amount must be 1–100."), ephemeral=True)
+            return
         await interaction.response.defer(
             ephemeral=True
         )
@@ -149,11 +158,12 @@ class Moderation(commands.Cog):
 
 
 
+    @discord.app_commands.guild_only()
     @discord.app_commands.command(
         name="mute",
         description="Timeout a user"
     )
-    @commands.has_permissions(moderate_members=True)
+    @discord.app_commands.checks.has_permissions(moderate_members=True)
     async def mute(
         self,
         interaction,
@@ -176,6 +186,9 @@ class Moderation(commands.Cog):
             return
 
 
+        if not 1 <= minutes <= 40320:
+            await interaction.response.send_message(embed=error("Minutes must be 1–40320."), ephemeral=True)
+            return
         await user.timeout(
             timedelta(minutes=minutes)
         )
@@ -189,11 +202,12 @@ class Moderation(commands.Cog):
 
 
 
+    @discord.app_commands.guild_only()
     @discord.app_commands.command(
         name="unmute",
         description="Remove timeout"
     )
-    @commands.has_permissions(moderate_members=True)
+    @discord.app_commands.checks.has_permissions(moderate_members=True)
     async def unmute(
         self,
         interaction,
@@ -226,11 +240,12 @@ class Moderation(commands.Cog):
 
 
 
+    @discord.app_commands.guild_only()
     @discord.app_commands.command(
         name="kick",
         description="Kick a user"
     )
-    @commands.has_permissions(kick_members=True)
+    @discord.app_commands.checks.has_permissions(kick_members=True)
     async def kick(
         self,
         interaction,
@@ -263,11 +278,12 @@ class Moderation(commands.Cog):
 
 
 
+    @discord.app_commands.guild_only()
     @discord.app_commands.command(
         name="ban",
         description="Ban a user"
     )
-    @commands.has_permissions(ban_members=True)
+    @discord.app_commands.checks.has_permissions(ban_members=True)
     async def ban(
         self,
         interaction,
@@ -300,11 +316,12 @@ class Moderation(commands.Cog):
 
 
 
+    @discord.app_commands.guild_only()
     @discord.app_commands.command(
         name="unban",
         description="Unban using ID"
     )
-    @commands.has_permissions(ban_members=True)
+    @discord.app_commands.checks.has_permissions(ban_members=True)
     async def unban(
         self,
         interaction,
@@ -333,11 +350,12 @@ class Moderation(commands.Cog):
     # ==========================
 
 
+    @discord.app_commands.guild_only()
     @discord.app_commands.command(
         name="lock",
         description="Lock channel"
     )
-    @commands.has_permissions(manage_channels=True)
+    @discord.app_commands.checks.has_permissions(manage_channels=True)
     async def lock(
         self,
         interaction
@@ -364,11 +382,12 @@ class Moderation(commands.Cog):
 
 
 
+    @discord.app_commands.guild_only()
     @discord.app_commands.command(
         name="unlock",
         description="Unlock channel"
     )
-    @commands.has_permissions(manage_channels=True)
+    @discord.app_commands.checks.has_permissions(manage_channels=True)
     async def unlock(
         self,
         interaction
@@ -400,11 +419,12 @@ class Moderation(commands.Cog):
     # ==========================
 
 
+    @discord.app_commands.guild_only()
     @discord.app_commands.command(
         name="embed",
         description="Send a custom embed"
     )
-    @commands.has_permissions(manage_messages=True)
+    @discord.app_commands.checks.has_permissions(manage_messages=True)
     async def embed_command(
         self,
         interaction,
@@ -440,11 +460,12 @@ class Moderation(commands.Cog):
     # ==========================
 
 
+    @discord.app_commands.guild_only()
     @discord.app_commands.command(
         name="ragebait",
         description="Silently ragebait a user"
     )
-    @commands.has_permissions(moderate_members=True)
+    @discord.app_commands.checks.has_permissions(moderate_members=True)
     async def ragebait(
         self,
         interaction,
@@ -500,19 +521,26 @@ class Moderation(commands.Cog):
 
 
 
+    @discord.app_commands.guild_only()
     @discord.app_commands.command(
         name="unragebait",
         description="Disable ragebait"
     )
+    @discord.app_commands.checks.has_permissions(moderate_members=True)
     async def unragebait(
         self,
         interaction,
         user: discord.Member
     ):
 
-        self.ragebait_users.discard(
-            user.id
-        )
+        allowed, msg = can_target(interaction.user, user)
+        if not allowed:
+            await interaction.response.send_message(embed=error(msg), ephemeral=True)
+            return
+        if user.id not in self.ragebait_users:
+            await interaction.response.send_message(embed=error("Ragebait is not active."), ephemeral=True)
+            return
+        self.ragebait_users.discard(user.id)
 
 
         await user.timeout(None)
@@ -532,6 +560,7 @@ class Moderation(commands.Cog):
     # ==========================
 
 
+    @discord.app_commands.guild_only()
     @discord.app_commands.command(
         name="channels",
         description="List channels and IDs"
@@ -560,6 +589,7 @@ class Moderation(commands.Cog):
 
 
 
+    @discord.app_commands.guild_only()
     @discord.app_commands.command(
         name="snipe",
         description="Show deleted message"
@@ -594,6 +624,7 @@ class Moderation(commands.Cog):
 
 
 
+    @discord.app_commands.guild_only()
     @discord.app_commands.command(
         name="editsnipe",
         description="Show edited message"
