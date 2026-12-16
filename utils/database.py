@@ -19,6 +19,9 @@ CREATE TABLE IF NOT EXISTS rc_pending_payouts (
  operation_id TEXT PRIMARY KEY, guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL,
  amount BIGINT NOT NULL CHECK(amount >= 0), kind TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS rc_payout_totals (
+ operation_id TEXT PRIMARY KEY REFERENCES rc_ledger(operation_id), amount BIGINT NOT NULL CHECK(amount>=0)
+);
 CREATE TABLE IF NOT EXISTS rc_cooldowns (
  guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL, reward TEXT NOT NULL,
  available_at TIMESTAMPTZ NOT NULL,
@@ -86,6 +89,7 @@ class Database:
         row=await self.account(conn,guild,user)
         immediate=min(amount,1000000000-row["wallet"])
         await self.change(conn,guild,user,operation,kind,immediate)
+        await conn.execute("INSERT INTO rc_payout_totals VALUES($1,$2)",operation,amount)
         await conn.execute("INSERT INTO rc_pending_payouts(operation_id,guild_id,user_id,amount,kind) VALUES($1,$2,$3,$4,$5)",operation,guild,user,amount-immediate,kind)
 
     async def claim_payouts(self,guild,user,operation):
