@@ -62,6 +62,8 @@ Python 3.12 and PostgreSQL are used by the integration tests.
    For a separate welcome/leave channel, optionally set
    `ROCKSTAR_JOIN_CHANNEL_ID` and `ROCKSTAR_LEAVE_CHANNEL_ID` to channel IDs
    in the test guild. If unset the original configured channels remain in use.
+   Set `ROCKSTAR_TEST_GUILD_ID` only for a staging bot to synchronize
+   commands to a private guild instead of globally.
 3. Start the bot: `python bot.py`.
 
 For unit tests and disposable database integration tests, set
