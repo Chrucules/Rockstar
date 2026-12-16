@@ -1,4 +1,5 @@
 import discord
+from utils.embeds import branded_embed
 from discord import app_commands
 from discord.ext import commands
 
@@ -108,7 +109,7 @@ class Shop(commands.Cog):
                 result = await action(db, conn, i.guild_id, i.user.id)
         except EconomyError as exc:
             result = str(exc)
-        await i.followup.send(embed=discord.Embed(title="⭐ Rockstar Shop", description=result,
+        await i.followup.send(embed=branded_embed(section="Marketplace", title="⭐ Rockstar Shop", description=result,
                               color=0xFFD700), ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
     @app_commands.command(description="Browse fictional luxury items and limited collectibles")
@@ -116,7 +117,7 @@ class Shop(commands.Cog):
         regular = "\n".join(f"**{item_label(k)}** — {v:,} RC · {rarity(k)}" for k,v in ITEMS.items())
         if interaction.guild_id is None:
             limited = "\n".join(f"**{item_label(k)}** — {p:,} RC · Edition of {cap}" for k,(p,cap) in COLLECTIBLES.items())
-            await interaction.response.send_message(embed=discord.Embed(title="⭐ Rockstar Shop",
+            await interaction.response.send_message(embed=branded_embed(section="Marketplace", title="⭐ Rockstar Shop",
                 description=regular+"\n\n**Limited editions**\n"+limited,color=0xFFD700),ephemeral=True)
             return
         async def action(db,c,g,u):
