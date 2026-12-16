@@ -1,4 +1,5 @@
 import discord
+from utils.embeds import branded_embed
 from discord import app_commands
 from discord.ext import commands, tasks
 import logging
@@ -66,7 +67,7 @@ class RPSDuel(commands.Cog):
                     body=str(exc)
         except EconomyError as exc:
             body=str(exc)
-        await i.followup.send(body,ephemeral=True)
+        await i.followup.send(embed=branded_embed(section="Casino", title="⭐ RPS Duel", description=body),ephemeral=True)
 
     async def find(self,c,i,match):
         row=await c.fetchrow("SELECT * FROM rc_rps_duels WHERE id=$1 AND guild_id=$2 FOR UPDATE",match,i.guild_id)
