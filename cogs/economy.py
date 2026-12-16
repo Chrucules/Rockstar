@@ -17,14 +17,15 @@ class Economy(commands.Cog):
     async def cog_unload(self):
         await self.db.close()
 
-    async def reply(self, interaction, action):
+    async def reply(self, interaction, action, section="Economy"):
+        create_embed, _, error, _ = section_helpers(section)
         await interaction.response.defer(ephemeral=True)
         try:
             message = await action()
         except EconomyError as exc:
             await interaction.followup.send(embed=error(str(exc)), ephemeral=True)
         else:
-            await interaction.followup.send(embed=create_embed("Economy", message), ephemeral=True)
+            await interaction.followup.send(embed=create_embed(section, message), ephemeral=True)
 
     @app_commands.command(name="balance", description="View your Rockstar Credits")
     @app_commands.guild_only()
@@ -48,7 +49,7 @@ class Economy(commands.Cog):
         async def action():
             wallet, bank = await self.db.move(interaction.guild_id, interaction.user.id, str(interaction.id), amount, deposit)
             return f"Wallet: **{wallet:,} RC**\nBank: **{bank:,} RC**"
-        await self.reply(interaction, action)
+        await self.reply(interaction, action, section="Banking")
 
     @app_commands.command(name="deposit", description="Move credits into your bank")
     @app_commands.guild_only()
@@ -71,7 +72,7 @@ class Economy(commands.Cog):
             if overflow:
                 result+=f" {overflow:,} RC reserved for the recipient because their wallet is full."
             return result
-        await self.reply(interaction, action)
+        await self.reply(interaction, action, section="Banking")
 
     async def reward(self, interaction, kind, amount, seconds):
         async def action():
@@ -106,7 +107,7 @@ class Economy(commands.Cog):
             async with self.db.pool.acquire() as conn:
                 rows = await conn.fetch("SELECT kind,wallet_delta,bank_delta FROM rc_ledger WHERE guild_id=$1 AND user_id=$2 ORDER BY created_at DESC LIMIT 15", interaction.guild_id, interaction.user.id)
             return "\n".join(f"{r['kind']}: wallet {r['wallet_delta']:+,}, bank {r['bank_delta']:+,}" for r in rows) or "No transactions yet."
-        await self.reply(interaction, action)
+        await self.reply(interaction, action, section="Banking")
 
     @app_commands.command(description="Claim pending game payouts into available wallet space")
     @app_commands.guild_only()
