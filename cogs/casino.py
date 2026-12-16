@@ -23,7 +23,7 @@ class Casino(commands.Cog):
                 op = str(interaction.id)
                 await db.change(conn, guild, user, op+":stake", game+":stake", -wager)
                 result, payout = outcome()
-                await db.change(conn, guild, user, op+":result", game+":result", payout)
+                await db.payout(conn, guild, user, op+":result", game+":result", payout)
         except EconomyError as exc:
             await interaction.followup.send(embed=error(str(exc)), ephemeral=True)
             return
