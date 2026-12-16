@@ -9,21 +9,29 @@ class EconomyExtras(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
 
-    async def valuations(self,c,g):
+    async def valuation_snapshot(self,db,g):
+        from cogs.stocks import prices
+        # Generate a stable quote outside the repeatable-read snapshot. The
+        # valuation itself does not mutate the stock market, assets or schema.
+        async with db.pool.acquire() as c:
+            async with c.transaction():
+                await c.execute("SELECT pg_advisory_xact_lock(748291034)")
+                epoch=await c.fetchval("SELECT floor(extract(epoch FROM now())/3600)::bigint")
+                quotes=await prices(c,epoch)
+            async with c.transaction(isolation="repeatable_read",readonly=True):
+                return await self.valuations(c,g,epoch,quotes)
+
+    async def valuations(self,c,g,epoch,quotes):
         from cogs.businesses import CATALOG
         from cogs.shop import ITEMS, COLLECTIBLES
-        from cogs.stocks import prices
-        await c.execute("SELECT pg_advisory_xact_lock(748291032)")
-        await c.execute("SELECT pg_advisory_xact_lock(748291033)")
-        await c.execute("SELECT pg_advisory_xact_lock(748291034)")
         rows=await c.fetch("SELECT user_id,wallet,bank FROM rc_accounts WHERE guild_id=$1",g)
         values={r["user_id"]:{"Wallet":r["wallet"],"Bank":r["bank"],"Businesses":0,"Shares":0,"Inventory":0,"Reserved payouts":0} for r in rows}
         for r in await c.fetch("SELECT user_id,sum(amount) AS total FROM rc_pending_payouts WHERE guild_id=$1 GROUP BY user_id",g):
             if r["user_id"] in values:
                 values[r["user_id"]]["Reserved payouts"]=int(r["total"])
         if await c.fetchval("SELECT to_regclass('rc_businesses') IS NOT NULL"):
-            await c.execute("ALTER TABLE rc_businesses ADD COLUMN IF NOT EXISTS level INTEGER NOT NULL DEFAULT 1")
-            for r in await c.fetch("SELECT user_id,kind,level FROM rc_businesses WHERE guild_id=$1",g):
+            for r in await c.fetch("""SELECT user_id,kind,coalesce((to_jsonb(b)->>'level')::integer,1) AS level
+                FROM rc_businesses b WHERE guild_id=$1""",g):
                 if r["user_id"] in values and r["kind"] in CATALOG:
                     p=CATALOG[r["kind"]][0]
                     values[r["user_id"]]["Businesses"]+=(p+sum(p*n//2 for n in range(1,r["level"])))//2
@@ -36,11 +44,9 @@ class EconomyExtras(commands.Cog):
                 if r["owner_id"] in values and r["item"] in COLLECTIBLES:
                     values[r["owner_id"]]["Inventory"]+=r["quantity"]*(COLLECTIBLES[r["item"]][0]//2)
         if await c.fetchval("SELECT to_regclass('rc_shares') IS NOT NULL"):
-            e=await c.fetchval("SELECT floor(extract(epoch FROM now())/3600)::bigint")
-            q=await prices(c,e)
             for r in await c.fetch("SELECT user_id,ticker,quantity FROM rc_shares WHERE guild_id=$1",g):
                 if r["user_id"] in values:
-                    values[r["user_id"]]["Shares"]+=r["quantity"]*q.get((r["ticker"],e),0)
+                    values[r["user_id"]]["Shares"]+=r["quantity"]*quotes.get((r["ticker"],epoch),0)
         return values
 
     @app_commands.command(description="View the richest players by estimated asset value")
@@ -51,8 +57,7 @@ class EconomyExtras(commands.Cog):
         if economy is None or economy.db.pool is None:
             await interaction.followup.send(embed=error("Economy unavailable."))
             return
-        async with economy.db.pool.acquire() as c,c.transaction(isolation="repeatable_read"):
-            values=await self.valuations(c,interaction.guild_id)
+        values=await self.valuation_snapshot(economy.db,interaction.guild_id)
         ranked=sorted(((u,sum(v.values())) for u,v in values.items()),key=lambda x:(-x[1],x[0]))[:10]
         body="\n".join(f"{i}. <@{u}> — {n:,} RC" for i,(u,n) in enumerate(ranked,1))
         await interaction.followup.send(embed=create_embed("Asset leaderboard",body or "No accounts yet."),allowed_mentions=discord.AllowedMentions.none())
@@ -66,10 +71,9 @@ class EconomyExtras(commands.Cog):
             await interaction.followup.send(embed=error("Economy unavailable."),ephemeral=True)
             return
         await economy.db.balance(interaction.guild_id,interaction.user.id)
-        async with economy.db.pool.acquire() as c,c.transaction(isolation="repeatable_read"):
-            values=await self.valuations(c,interaction.guild_id)
+        values=await self.valuation_snapshot(economy.db,interaction.guild_id)
         v=values[interaction.user.id]
-        body="\n".join(f"{k}: {n:,} RC" for k,n in v.items())+f"\n\n**Estimated net worth: {sum(v.values()):,} RC**\nBusinesses and items use resale value. Shares use current quotes. Active game stakes and uncollected business income are excluded."
+        body="\n".join(f"{k}: {n:,} RC" for k,n in v.items())+f"\n\n**Estimated net worth: {sum(v.values()):,} RC**\nBusinesses and items use resale value. Shares use the hourly quote captured before valuation. Active game stakes and uncollected business income are excluded."
         await interaction.followup.send(embed=create_embed("Net worth",body),ephemeral=True)
 
     async def casino_rows(self,interaction):
