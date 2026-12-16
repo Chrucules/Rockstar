@@ -38,6 +38,8 @@ CREATE TABLE IF NOT EXISTS rc_cooldowns (
  available_at TIMESTAMPTZ NOT NULL,
  PRIMARY KEY(guild_id,user_id,reward)
 );
+CREATE INDEX IF NOT EXISTS rc_ledger_recent_idx
+ ON rc_ledger(guild_id,user_id,created_at DESC,operation_id DESC);
 CREATE INDEX IF NOT EXISTS rc_pending_active_idx
  ON rc_pending_payouts(guild_id,user_id,operation_id) WHERE amount>0;
 """ + PROGRESSION_SCHEMA + CONTROL_SCHEMA
