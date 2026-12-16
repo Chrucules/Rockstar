@@ -67,6 +67,44 @@ class EconomyExtras(commands.Cog):
         body="\n".join(f"**{g.title()}** | Stakes {v[0]:,} | Returns {v[1]:,} | Net flow {v[1]-v[0]:+,} RC | Result records {v[2]}" for g,v in sorted(totals.items()))
         await interaction.followup.send(embed=create_embed("Casino statistics",(body or "No casino activity.")+"\n\nNet flow includes active stakes and refunds; it is not settled profit. Older overflow payouts may be understated."),ephemeral=True)
 
+    @app_commands.command(description="View completed casino outcomes and biggest profit")
+    @app_commands.guild_only()
+    async def casinoresults(self,interaction:discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        economy=self.bot.get_cog("Economy")
+        if economy is None or economy.db.pool is None:
+            await interaction.followup.send(embed=error("Economy unavailable."),ephemeral=True)
+            return
+        async with economy.db.pool.acquire() as c,c.transaction(isolation="repeatable_read",readonly=True):
+            rows=await c.fetch("""SELECT s.kind,s.wallet_delta AS stake,
+                coalesce(t.amount,r.wallet_delta+coalesce(p.amount,0)) AS returned
+                FROM rc_ledger s JOIN rc_ledger r ON r.guild_id=s.guild_id AND r.user_id=s.user_id
+                AND r.kind=replace(s.kind,':stake',':result')
+                AND r.operation_id=replace(s.operation_id,':stake',':result')
+                LEFT JOIN rc_payout_totals t ON t.operation_id=r.operation_id
+                LEFT JOIN rc_pending_payouts p ON p.operation_id=r.operation_id
+                WHERE s.guild_id=$1 AND s.user_id=$2 AND s.kind IN
+                ('coinflip:stake','dice:stake','slots:stake','rps:stake','blackjack:stake','mines:stake')
+                """,interaction.guild_id,interaction.user.id)
+            results=[(r["kind"].split(":")[0],int(r["returned"]+r["stake"])) for r in rows]
+            for table in ("rc_poker_results","rc_jackpot_rounds"):
+                if not await c.fetchval("SELECT to_regclass($1) IS NOT NULL",table):
+                    continue
+                if table=="rc_poker_results":
+                    extra=await c.fetch("SELECT returned-buyin AS net FROM rc_poker_results WHERE guild_id=$1 AND user_id=$2",interaction.guild_id,interaction.user.id)
+                    results.extend(("poker",int(r["net"])) for r in extra)
+                else:
+                    extra=await c.fetch("""SELECT CASE WHEN r.winner=e.user_id THEN r.pot ELSE 0 END-e.amount AS net
+                        FROM rc_jackpot_rounds r JOIN rc_jackpot_entries e ON e.round_id=r.id
+                        WHERE r.guild_id=$1 AND e.user_id=$2 AND r.settled AND r.winner IS NOT NULL""",interaction.guild_id,interaction.user.id)
+                    results.extend(("jackpot",int(r["net"])) for r in extra)
+        from collections import Counter
+        counts=Counter(g for g,n in results)
+        favorite=max(counts,key=lambda g:(counts[g],g)) if counts else "None"
+        net=sum(n for g,n in results)
+        body=f"Completed wagered games: {len(results)}\nProfitable: {sum(n>0 for g,n in results)} | Losses: {sum(n<0 for g,n in results)} | Break-even: {sum(n==0 for g,n in results)}\nSettled net: {net:+,} RC\nBiggest profit: {max([0]+[n for g,n in results]):,} RC\nMost played: {favorite.title()}\n\nExcludes canceled rounds and free games. Break-even includes ties and zero-profit returns. Older overflow payouts may be understated."
+        await interaction.followup.send(embed=create_embed("Settled casino results",body),ephemeral=True)
+
     @app_commands.command(description="View recent casino ledger activity")
     @app_commands.guild_only()
     async def gamehistory(self,interaction:discord.Interaction):
