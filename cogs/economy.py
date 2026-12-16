@@ -94,5 +94,13 @@ class Economy(commands.Cog):
             return "\n".join(f"{r['kind']}: wallet {r['wallet_delta']:+,}, bank {r['bank_delta']:+,}" for r in rows) or "No transactions yet."
         await self.reply(interaction, action)
 
+    @app_commands.command(description="Claim pending game payouts into available wallet space")
+    @app_commands.guild_only()
+    async def claimpayouts(self,interaction:discord.Interaction):
+        async def action():
+            claimed,remaining=await self.db.claim_payouts(interaction.guild_id,interaction.user.id,str(interaction.id))
+            return f"Claimed: {claimed:,} RC | Pending: {remaining:,} RC"
+        await self.reply(interaction,action)
+
 async def setup(bot):
     await bot.add_cog(Economy(bot))
