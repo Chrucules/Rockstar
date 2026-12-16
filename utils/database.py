@@ -1,5 +1,6 @@
 """Transactional, guild-scoped fictional credit accounts."""
 import os
+import math
 import asyncpg
 from utils.progression import SCHEMA as PROGRESSION_SCHEMA, record_ledger_badges
 from utils.admin_controls import SCHEMA as CONTROL_SCHEMA, restricted_activity
@@ -37,6 +38,8 @@ CREATE TABLE IF NOT EXISTS rc_cooldowns (
  available_at TIMESTAMPTZ NOT NULL,
  PRIMARY KEY(guild_id,user_id,reward)
 );
+CREATE INDEX IF NOT EXISTS rc_pending_active_idx
+ ON rc_pending_payouts(guild_id,user_id,operation_id) WHERE amount>0;
 """ + PROGRESSION_SCHEMA + CONTROL_SCHEMA
 
 class EconomyError(Exception):
@@ -56,6 +59,7 @@ class Database:
                 async with conn.transaction():
                     await conn.execute("SELECT pg_advisory_xact_lock(748291031)")
                     await conn.execute(SCHEMA)
+                    await self.backfill_openings(conn)
         except BaseException:
             await self.close()
             raise
@@ -65,10 +69,40 @@ class Database:
             await self.pool.close()
             self.pool = None
 
+    async def backfill_openings(self,conn):
+        """Record a legacy starter grant only when ledger arithmetic proves it.
+        Never alter balances or infer a missing/unexplained balance adjustment.
+        Opening backfill time is the migration time, not the original join date.
+        """
+        await conn.execute("""WITH totals AS (
+            SELECT guild_id,user_id,sum(wallet_delta) AS wallet,sum(bank_delta) AS bank
+            FROM rc_ledger GROUP BY guild_id,user_id
+        )
+        INSERT INTO rc_ledger(operation_id,guild_id,user_id,kind,wallet_delta,bank_delta)
+        SELECT 'account:open:'||a.guild_id::text||':'||a.user_id::text,
+               a.guild_id,a.user_id,'account:opening_backfill',1000,0
+        FROM rc_accounts a LEFT JOIN totals t USING(guild_id,user_id)
+        WHERE a.wallet-coalesce(t.wallet,0)=1000 AND a.bank-coalesce(t.bank,0)=0
+          AND NOT EXISTS(SELECT 1 FROM rc_ledger l WHERE l.operation_id=
+            'account:open:'||a.guild_id::text||':'||a.user_id::text)
+        ON CONFLICT DO NOTHING""")
+
     async def account(self, conn, guild, user):
-        await conn.execute(
-            "INSERT INTO rc_accounts(guild_id,user_id) VALUES($1,$2) ON CONFLICT DO NOTHING",
+        if not conn.is_in_transaction():
+            raise EconomyError("Account changes require an active transaction.")
+        row=await conn.fetchrow(
+            "SELECT wallet,bank FROM rc_accounts WHERE guild_id=$1 AND user_id=$2 FOR UPDATE",
             guild,user)
+        if row is not None:
+            return row
+        created=await conn.fetchrow(
+            "INSERT INTO rc_accounts(guild_id,user_id) VALUES($1,$2) ON CONFLICT DO NOTHING RETURNING wallet,bank",
+            guild,user)
+        if created is not None:
+            await conn.execute("""INSERT INTO rc_ledger(operation_id,guild_id,user_id,kind,wallet_delta,bank_delta)
+                VALUES($1,$2,$3,'account:open',$4,$5)""",
+                f"account:open:{guild}:{user}",guild,user,created["wallet"],created["bank"])
+            return created
         return await conn.fetchrow(
             "SELECT wallet,bank FROM rc_accounts WHERE guild_id=$1 AND user_id=$2 FOR UPDATE",
             guild,user)
@@ -78,6 +112,8 @@ class Database:
             return dict(await self.account(conn,guild,user))
 
     async def change(self,conn,guild,user,operation,kind,wallet_delta,bank_delta=0):
+        if type(wallet_delta) is not int or type(bank_delta) is not int or not operation or not kind:
+            raise EconomyError("Invalid ledger operation.")
         row = await self.account(conn,guild,user)
         outgoing,maintenance=restricted_activity(kind,wallet_delta,bank_delta)
         if outgoing and await conn.fetchval("SELECT frozen FROM rc_account_controls WHERE guild_id=$1 AND user_id=$2",guild,user):
@@ -87,9 +123,11 @@ class Database:
         if maintenance and await conn.fetchval("SELECT maintenance FROM rc_economy_controls WHERE guild_id=$1",guild):
             raise EconomyError("The economy is in maintenance mode. New spending and reward claims are paused.")
         if wallet_delta<0 and kind in ("coinflip:stake","dice:stake","slots:stake","rps:stake","blackjack:stake","mines:stake","poker:buyin","jackpot:stake"):
-            await conn.execute("INSERT INTO rc_casino_settings(guild_id) VALUES($1) ON CONFLICT DO NOTHING",guild)
-            enabled=await conn.fetchval("SELECT enabled FROM rc_casino_settings WHERE guild_id=$1 FOR SHARE",guild)
-            if not enabled:
+            # Missing settings means enabled. Avoid taking a shared write-row
+            # lock while holding multiple player accounts, which can deadlock
+            # with the first wager or a concurrent administrator toggle.
+            enabled=await conn.fetchval("SELECT enabled FROM rc_casino_settings WHERE guild_id=$1",guild)
+            if enabled is False:
                 raise EconomyError("Casino is disabled in this server.")
             await conn.execute("INSERT INTO rc_casino_limits(guild_id,user_id) VALUES($1,$2) ON CONFLICT DO NOTHING",guild,user)
             limits=await conn.fetchrow("SELECT daily_limit,coalesce(excluded_until>now(),FALSE) AS excluded FROM rc_casino_limits WHERE guild_id=$1 AND user_id=$2 FOR UPDATE",guild,user)
@@ -116,13 +154,16 @@ class Database:
         return wallet,bank
 
     async def payout(self,conn,guild,user,operation,kind,amount):
-        if type(amount) is not int or amount < 0:
+        if type(amount) is not int or not 0 <= amount <= 2**63-1:
             raise EconomyError("Invalid payout.")
         row=await self.account(conn,guild,user)
         immediate=min(amount,1000000000-row["wallet"])
         await self.change(conn,guild,user,operation,kind,immediate)
         await conn.execute("INSERT INTO rc_payout_totals VALUES($1,$2)",operation,amount)
-        await conn.execute("INSERT INTO rc_pending_payouts(operation_id,guild_id,user_id,amount,kind) VALUES($1,$2,$3,$4,$5)",operation,guild,user,amount-immediate,kind)
+        overflow=amount-immediate
+        if overflow:
+            await conn.execute("INSERT INTO rc_pending_payouts(operation_id,guild_id,user_id,amount,kind) VALUES($1,$2,$3,$4,$5)",operation,guild,user,overflow,kind)
+        return overflow
 
     async def claim_payouts(self,guild,user,operation):
         async with self.pool.acquire() as conn, conn.transaction():
@@ -137,7 +178,8 @@ class Database:
                 await conn.execute("UPDATE rc_pending_payouts SET amount=amount-$2 WHERE operation_id=$1",pending["operation_id"],take)
                 claimed+=take
                 space-=take
-            await self.change(conn,guild,user,operation,"payout:claim",claimed)
+            if claimed:
+                await self.change(conn,guild,user,operation,"payout:claim",claimed)
             return claimed,sum(p["amount"] for p in rows)-claimed
 
     async def move(self,guild,user,operation,amount,deposit):
@@ -154,9 +196,11 @@ class Database:
             for user in sorted((sender,recipient)):
                 await self.account(conn,guild,user)
             await self.change(conn,guild,sender,operation+":out","pay",-amount)
-            await self.change(conn,guild,recipient,operation+":in","receive",amount)
+            return await self.payout(conn,guild,recipient,operation+":in","receive",amount)
 
     async def reward(self,guild,user,operation,kind,amount,seconds):
+        if type(amount) is not int or amount<=0 or not isinstance(seconds,(int,float)) or not math.isfinite(seconds) or seconds<=0:
+            raise EconomyError("Invalid reward.")
         async with self.pool.acquire() as conn, conn.transaction():
             await self.account(conn,guild,user)
             ready = await conn.fetchval(
