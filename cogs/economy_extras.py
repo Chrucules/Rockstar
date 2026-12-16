@@ -3,7 +3,7 @@ from discord import app_commands
 from discord.ext import commands
 from utils.database import EconomyError
 from utils.embeds import create_embed, error
-from utils.casino_stats import settled_stats,recent_outcomes,credit_flows,summary
+from utils.casino_stats import settled_stats,recent_outcomes,credit_flows,summary,game_case,display_game
 
 class EconomyExtras(commands.Cog):
     def __init__(self, bot):
@@ -81,7 +81,8 @@ class EconomyExtras(commands.Cog):
         if economy is None or economy.db.pool is None:
             raise EconomyError("Economy unavailable.")
         async with economy.db.pool.acquire() as conn:
-            return await conn.fetch("""SELECT l.operation_id,CASE WHEN l.operation_id LIKE 'rps:%:refund:%' THEN 'rps:refund' ELSE l.kind END AS kind,l.created_at,
+            return await conn.fetch(f"""SELECT l.operation_id,{game_case('l')} AS game,
+                CASE WHEN l.operation_id LIKE 'rps:%:refund:%' THEN 'rps:refund' ELSE l.kind END AS kind,l.created_at,
                 CASE WHEN l.wallet_delta>=0 THEN coalesce(t.amount,l.wallet_delta+coalesce(p.amount,0)) ELSE l.wallet_delta END AS amount
                 FROM rc_ledger l LEFT JOIN rc_payout_totals t USING(operation_id)
                 LEFT JOIN rc_pending_payouts p USING(operation_id)
@@ -106,7 +107,7 @@ class EconomyExtras(commands.Cog):
             game=row["game"]
             results=complete.get(game)
             staked,returned,refunds=(int(row[k]) for k in ("stakes","returns","refunds"))
-            lines.append(f"**{game.title()}** · {results['played'] if results else 0} completed\n"
+            lines.append(f"**{display_game(game)}** · {results['played'] if results else 0} completed\n"
                 f"Stakes {staked:,} | Returns {returned:,} | Refunds {refunds:,} RC\n"
                 f"Settled net: {int(results['net']) if results else 0:+,} RC"
                 + (f" · {results['wins']} profit / {results['losses']} loss / {results['even']} even" if results else ""))
@@ -132,10 +133,10 @@ class EconomyExtras(commands.Cog):
               f"Profitable rounds: {ratio:.1%}\n"
               f"Settled stakes: {v['stakes']:,} RC | Returns: {v['returns']:,} RC\n"
               f"Settled net: {v['net']:+,} RC\nBiggest profit: {v['biggest_win']:,} RC | Biggest loss: {v['biggest_loss']:,} RC\n"
-              f"Most played: {v['favorite'].title()}")
+              f"Most played: {display_game(v['favorite'])}")
         if recent:
             body+="\n\n**Recent settled outcomes**\n"+("\n".join(
-                f"{r['game'].title()} · {r['stake']:,} wagered · {r['returned']-r['stake']:+,} RC net"+(f" <t:{int(r['ended_at'].timestamp())}:R>" if r["ended_at"] else "")
+                f"{display_game(r['game'])} · {r['stake']:,} wagered · {r['returned']-r['stake']:+,} RC net"+(f" <t:{int(r['ended_at'].timestamp())}:R>" if r["ended_at"] else "")
                 for r in history) or "None recorded.")
         body+="\n\nExcludes refunds, canceled rounds and free games. Legacy overflow records may be incomplete."
         await interaction.followup.send(embed=create_embed("Settled casino results",body),ephemeral=True)
@@ -149,7 +150,7 @@ class EconomyExtras(commands.Cog):
         except EconomyError as exc:
             await interaction.followup.send(embed=error(str(exc)),ephemeral=True)
             return
-        body="\n".join(f"<t:{int(r['created_at'].timestamp())}:R> | {r['kind']} | {r['amount']:+,} RC" for r in rows[:15])
+        body="\n".join(f"<t:{int(r['created_at'].timestamp())}:R> | {display_game(r['game'])} · {r['kind'].split(':',1)[-1]} | {r['amount']:+,} RC" for r in rows[:15])
         await interaction.followup.send(embed=create_embed("Casino activity",body or "No casino activity."),ephemeral=True)
 
 async def setup(bot):
