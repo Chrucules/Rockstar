@@ -22,12 +22,13 @@ class ModerationRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     def test_configurable_welcome_channel_default_and_invalid(self):
         with patch.dict(os.environ,{},clear=True):
-            self.assertEqual(config.channel_id("ROCKSTAR_JOIN_CHANNEL_ID",123),123)
+            self.assertEqual(config.discord_id("ROCKSTAR_JOIN_CHANNEL_ID",123),123)
+            self.assertIsNone(config.discord_id("ROCKSTAR_TEST_GUILD_ID"))
         with patch.dict(os.environ,{"ROCKSTAR_JOIN_CHANNEL_ID":"456"}):
-            self.assertEqual(config.channel_id("ROCKSTAR_JOIN_CHANNEL_ID",123),456)
+            self.assertEqual(config.discord_id("ROCKSTAR_JOIN_CHANNEL_ID",123),456)
         with patch.dict(os.environ,{"ROCKSTAR_JOIN_CHANNEL_ID":"invalid"}):
             with self.assertRaisesRegex(RuntimeError,"ROCKSTAR_JOIN_CHANNEL_ID"):
-                config.channel_id("ROCKSTAR_JOIN_CHANNEL_ID",123)
+                config.discord_id("ROCKSTAR_JOIN_CHANNEL_ID",123)
 
     async def test_welcome_and_leave_embed_only_matching_guild(self):
         guild=SimpleNamespace(id=1,name="Test guild",member_count=10)
