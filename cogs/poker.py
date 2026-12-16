@@ -1,6 +1,6 @@
 import discord
 import json
-from utils.poker import shuffled_deck
+from utils.poker import shuffled_deck, best_hand, distribute_pots
 from discord import app_commands
 from discord.ext import commands
 from utils.database import EconomyError
@@ -131,6 +131,86 @@ class Poker(commands.Cog):
             row,state=await self.active_hand(c,g,u)
             community=" ".join(card_name(x) for x in state["community"]) or "Not dealt yet"
             return f"Street: {state['street']} | Board: {community} | Pot: {sum(state['contributions'].values()):,} RC | Turn: <@{state['players'][state['turn']]}>"
+        await self.run(interaction,action)
+
+    async def settle_hand(self,db,c,g,row,state):
+        live=[p for p in state["players"] if p not in state["folded"]]
+        if len(live)==1:
+            rankings={live[0]:(0,)}
+        else:
+            rankings={p:best_hand(state["hole"][p]+state["community"]) for p in live}
+        order=state["players"][state["dealer"]+1:]+state["players"][:state["dealer"]+1]
+        payouts=distribute_pots(state["contributions"],rankings,order)
+        lines=[]
+        for p in sorted(state["players"],key=int):
+            total=state["stacks"][p]+payouts[p]
+            await db.payout(c,g,int(p),f"poker:{row['id']}:settle:{p}","poker:result",total)
+            lines.append(f"<@{p}>: {total:,} RC returned")
+        await c.execute("DELETE FROM rc_poker_tables WHERE id=$1",row["id"])
+        return "Hand finished.\\n"+"\\n".join(lines)
+
+    @poker.command(name="act",description="Fold, check, call, raise or go all-in on your turn")
+    @app_commands.choices(move=[app_commands.Choice(name=x,value=x) for x in ("fold","check","call","raise","all-in")])
+    async def act(self,interaction:discord.Interaction,move:app_commands.Choice[str],amount:app_commands.Range[int,0,6000000]=0):
+        async def action(db,c,g,u):
+            row,s=await self.active_hand(c,g,u)
+            p=str(u)
+            if s["players"][s["turn"]]!=p:
+                raise EconomyError("Not your turn.")
+            highest=max(s["bets"].values())
+            due=highest-s["bets"][p]
+            stack=s["stacks"][p]
+            m=move.value
+            paid=0
+            if m=="fold":
+                s["folded"].append(p)
+            elif m=="check":
+                if due:
+                    raise EconomyError("You must call or fold.")
+            elif m=="call":
+                paid=min(stack,due)
+            elif m in ("raise","all-in"):
+                paid=stack if m=="all-in" else amount
+                if paid>stack or paid<=0:
+                    raise EconomyError("Invalid amount.")
+                if paid>due and paid-due<s["blind"]:
+                    raise EconomyError("Raise must be at least one big blind above the call.")
+                if m=="raise" and paid<=due:
+                    raise EconomyError("Raise must exceed the call.")
+                if paid>due:
+                    s["acted"]=[]
+            s["stacks"][p]-=paid
+            s["bets"][p]+=paid
+            s["contributions"][p]+=paid
+            if p not in s["acted"]:
+                s["acted"].append(p)
+            while True:
+                live=[x for x in s["players"] if x not in s["folded"]]
+                if len(live)==1:
+                    return await self.settle_hand(db,c,g,row,s)
+                able=[x for x in live if s["stacks"][x]>0]
+                highest=max(s["bets"].values())
+                pending=[x for x in able if s["bets"][x]<highest or x not in s["acted"]]
+                if len(able)<=1 and all(s["bets"][x]>=highest for x in able):
+                    pending=[]
+                if pending:
+                    for step in range(1,len(s["players"])+1):
+                        idx=(s["turn"]+step)%len(s["players"])
+                        if s["players"][idx] in pending:
+                            s["turn"]=idx
+                            break
+                    break
+                if s["street"]=="river":
+                    return await self.settle_hand(db,c,g,row,s)
+                s["deck"].pop()
+                count=3 if s["street"]=="preflop" else 1
+                s["community"].extend(s["deck"].pop() for _ in range(count))
+                s["street"]={"preflop":"flop","flop":"turn","turn":"river"}[s["street"]]
+                s["bets"]={x:0 for x in s["players"]}
+                s["acted"]=[]
+                s["turn"]=s["dealer"]
+            await c.execute("UPDATE rc_poker_tables SET hand=$2 WHERE id=$1",row["id"],json.dumps(s))
+            return f"{s['street']} | Pot: {sum(s['contributions'].values()):,} RC | Next: <@{s['players'][s['turn']]}>"
         await self.run(interaction,action)
 
 def card_name(card):
