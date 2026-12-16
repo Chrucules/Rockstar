@@ -84,7 +84,8 @@ class HelpView(discord.ui.View):
         self.next.disabled=self.page+1==page_count
         body="\n\n".join(f"**/{name}**\n{description}" for name,description in entries[self.page*PAGE_SIZE:(self.page+1)*PAGE_SIZE])
         card=discord.Embed(title=f"⭐ Rockstar · {emoji} {self.category}",description=body,color=EMBED_COLOR)
-        card.set_footer(text=f"{FOOTER_TEXT} · Page {self.page+1}/{page_count} · {len(entries)} commands")
+        section={"Moderation":"Security","Assets":"Marketplace","Owner":"Security"}.get(self.category,self.category)
+        card.set_footer(text=f"⭐ Rockstar {section}\n{FOOTER_TEXT} · Page {self.page+1}/{page_count} · {len(entries)} commands")
         return card
 
     async def choose(self,i):
