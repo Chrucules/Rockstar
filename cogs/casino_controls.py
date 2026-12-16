@@ -51,7 +51,7 @@ class CasinoControls(commands.Cog):
     async def dashboard(self,interaction:discord.Interaction):
         async def action(c,g,u):
             enabled=await c.fetchval("SELECT enabled FROM rc_casino_settings WHERE guild_id=$1",g)
-            return ("New wagers disabled." if enabled is False else "New wagers enabled.")+"\n/coinflip • /dice • /slots • /rps • /rpsduel • /blackjack • /mines • /poker • /jackpot\n/gamblestats • /casinoresults • /gamehistory\n/casino limits • /casino exclude • /casino odds"
+            return ("New wagers disabled." if enabled is False else "New wagers enabled.")+"\n/coinflip • /coinflipduel • /dice • /slots • /rps • /rpsduel • /blackjack • /mines • /poker • /jackpot\n/gamblestats • /casinoresults • /gamehistory\n/casino limits • /casino exclude • /casino odds"
         await self.run(interaction,action)
 
     @casino.command(name="odds",description="Read casino payout and probability rules")
@@ -60,3 +60,4 @@ class CasinoControls(commands.Cog):
 
 async def setup(bot):
     await bot.add_cog(CasinoControls(bot))
+
