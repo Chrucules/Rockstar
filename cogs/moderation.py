@@ -17,12 +17,26 @@ class Moderation(commands.Cog):
         self.ragebait_tasks={}
         self.deleted_messages=OrderedDict()
         self.edited_messages=OrderedDict()
+        self.channel_lock=asyncio.Lock()
 
     async def cog_load(self):
         economy=self.bot.get_cog("Economy")
         async with economy.db.pool.acquire() as c:
             await c.execute("""CREATE TABLE IF NOT EXISTS rc_autoroles (
-                guild_id BIGINT PRIMARY KEY,role_id BIGINT NOT NULL)""")
+                guild_id BIGINT PRIMARY KEY,role_id BIGINT NOT NULL);
+                CREATE TABLE IF NOT EXISTS rc_channel_locks (
+                    guild_id BIGINT NOT NULL,channel_id BIGINT NOT NULL,
+                    previous_send BOOLEAN,active BOOLEAN NOT NULL DEFAULT TRUE,
+                    PRIMARY KEY(guild_id,channel_id)
+                );
+                ALTER TABLE rc_channel_locks ADD COLUMN IF NOT EXISTS active BOOLEAN NOT NULL DEFAULT TRUE""")
+
+    @commands.Cog.listener()
+    async def on_guild_channel_delete(self,channel):
+        economy=self.bot.get_cog("Economy")
+        if economy is not None and economy.db.pool is not None:
+            async with economy.db.pool.acquire() as c:
+                await c.execute("DELETE FROM rc_channel_locks WHERE guild_id=$1 AND channel_id=$2",channel.guild.id,channel.id)
 
     def cog_unload(self):
         for task in self.ragebait_tasks.values():
@@ -341,68 +355,62 @@ class Moderation(commands.Cog):
     # ==========================
 
 
-    @discord.app_commands.guild_only()
-    @discord.app_commands.command(
-        name="lock",
-        description="Lock channel"
-    )
-    @discord.app_commands.checks.has_permissions(manage_channels=True)
-    async def lock(
-        self,
-        interaction
-    ):
-
-        overwrite = interaction.channel.overwrites_for(
-            interaction.guild.default_role
-        )
-
-        overwrite.send_messages = False
-
-
-        await interaction.channel.set_permissions(
-            interaction.guild.default_role,
-            overwrite=overwrite
-        )
-
-
-        await interaction.response.send_message(
-            embed=success(
-                "Channel locked."
+    async def set_channel_lock(self, interaction, locked):
+        channel=interaction.channel
+        if not callable(getattr(channel,"overwrites_for",None)) or not callable(getattr(channel,"set_permissions",None)):
+            await interaction.response.send_message(embed=error("This channel type cannot be locked with this command."),ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        guild=interaction.guild
+        pool=self.bot.get_cog("Economy").db.pool
+        async with self.channel_lock:
+            overwrite=channel.overwrites_for(guild.default_role)
+            async with pool.acquire() as c:
+                if locked:
+                    # Save the original tri-state permission before the Discord edit.
+                    # Repeat /lock calls cannot overwrite it.
+                    await c.execute("""INSERT INTO rc_channel_locks(guild_id,channel_id,previous_send)
+                        VALUES($1,$2,$3) ON CONFLICT(guild_id,channel_id) DO UPDATE
+                        SET previous_send=EXCLUDED.previous_send,active=TRUE
+                        WHERE NOT rc_channel_locks.active""",guild.id,channel.id,overwrite.send_messages)
+                    overwrite.send_messages=False
+                else:
+                    row=await c.fetchrow("SELECT previous_send,active FROM rc_channel_locks WHERE guild_id=$1 AND channel_id=$2",guild.id,channel.id)
+                    if row is not None and not row["active"]:
+                        await interaction.followup.send(embed=success("Rockstar has already restored this channel."),ephemeral=True)
+                        return
+                    # Older Rockstar builds saved no snapshot. Preserve their
+                    # explicit unlock behavior if a channel has no saved state.
+                    overwrite.send_messages=row["previous_send"] if row is not None else True
+            try:
+                await channel.set_permissions(
+                    guild.default_role,overwrite=None if overwrite.is_empty() else overwrite,
+                    reason="Rockstar channel lock" if locked else "Rockstar channel unlock"
+                )
+            except discord.HTTPException:
+                await interaction.followup.send(embed=error("Discord could not update this channel. The saved permission state is retained for retry."),ephemeral=True)
+                return
+            if not locked:
+                async with pool.acquire() as c:
+                    await c.execute("UPDATE rc_channel_locks SET active=FALSE WHERE guild_id=$1 AND channel_id=$2",guild.id,channel.id)
+            message="Channel locked." if locked else (
+                "Original channel permission restored (previously denied)." if overwrite.send_messages is False
+                else "Channel unlocked. Original permission restored." if row is not None
+                else "Channel unlocked."
             )
-        )
-
-
+        await interaction.followup.send(embed=success(message),ephemeral=True)
 
     @discord.app_commands.guild_only()
-    @discord.app_commands.command(
-        name="unlock",
-        description="Unlock channel"
-    )
+    @discord.app_commands.command(name="lock",description="Lock channel")
     @discord.app_commands.checks.has_permissions(manage_channels=True)
-    async def unlock(
-        self,
-        interaction
-    ):
+    async def lock(self,interaction):
+        await self.set_channel_lock(interaction,True)
 
-        overwrite = interaction.channel.overwrites_for(
-            interaction.guild.default_role
-        )
-
-        overwrite.send_messages = True
-
-
-        await interaction.channel.set_permissions(
-            interaction.guild.default_role,
-            overwrite=overwrite
-        )
-
-
-        await interaction.response.send_message(
-            embed=success(
-                "Channel unlocked."
-            )
-        )
-
+    @discord.app_commands.guild_only()
+    @discord.app_commands.command(name="unlock",description="Unlock channel")
+    @discord.app_commands.checks.has_permissions(manage_channels=True)
+    async def unlock(self,interaction):
+        await self.set_channel_lock(interaction,False)
 
 
     # ==========================
