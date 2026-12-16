@@ -72,9 +72,14 @@ class Rockstar(commands.Bot):
             except Exception as exc:
                 raise RuntimeError(f"Extension failed: {filename}; command sync aborted") from exc
 
-        synced = await self.tree.sync()
-
-        print(f"Synced {len(synced)} commands")
+        if config.TEST_GUILD_ID is not None:
+            guild = discord.Object(id=config.TEST_GUILD_ID)
+            self.tree.copy_global_to(guild=guild)
+            synced = await self.tree.sync(guild=guild)
+            print(f"Synced {len(synced)} commands to the staging guild")
+        else:
+            synced = await self.tree.sync()
+            print(f"Synced {len(synced)} commands globally")
 
 
 bot = Rockstar()
