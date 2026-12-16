@@ -40,7 +40,7 @@ class RPSDuel(commands.Cog):
             expires TIMESTAMPTZ NOT NULL DEFAULT now()+interval '5 minutes')""")
         await c.execute("ALTER TABLE rc_rps_duels ADD COLUMN IF NOT EXISTS wager BIGINT NOT NULL DEFAULT 0")
         await c.execute("ALTER TABLE rc_rps_duels ADD COLUMN IF NOT EXISTS settled BOOLEAN NOT NULL DEFAULT false")
-        expired=await c.fetch("SELECT * FROM rc_rps_duels WHERE expires<=now() AND NOT settled FOR UPDATE")
+        expired=await c.fetch("SELECT * FROM rc_rps_duels WHERE expires<=clock_timestamp() AND NOT settled FOR UPDATE")
         for row in expired:
             if row["accepted"] and row["wager"]:
                 for uid in sorted((row["challenger"],row["opponent"])):
@@ -57,7 +57,13 @@ class RPSDuel(commands.Cog):
         try:
             async with economy.db.pool.acquire() as c,c.transaction():
                 await self.cleanup(c,economy)
-                body=await action(c)
+                # The savepoint rolls back invalid user actions but commits
+                # any already-due refunds processed by cleanup.
+                try:
+                    async with c.transaction():
+                        body=await action(c)
+                except EconomyError as exc:
+                    body=str(exc)
         except EconomyError as exc:
             body=str(exc)
         await i.followup.send(body,ephemeral=True)
@@ -87,7 +93,10 @@ class RPSDuel(commands.Cog):
                 raise EconomyError("Already accepted.")
             db=self.bot.get_cog("Economy").db
             if row["wager"]:
-                for uid in sorted((row["challenger"],row["opponent"])):
+                players=sorted((row["challenger"],row["opponent"]))
+                for uid in players:
+                    await db.account(c,row["guild_id"],uid)
+                for uid in players:
                     await db.change(c,row["guild_id"],uid,f"rps:{row['id']}:stake:{uid}","rps:stake",-row["wager"])
             await c.execute("UPDATE rc_rps_duels SET accepted=true WHERE id=$1",row["id"])
             return "Accepted. Both players can submit a private move."
