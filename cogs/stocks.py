@@ -1,4 +1,4 @@
-import hashlib
+import secrets
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -6,9 +6,16 @@ from utils.database import EconomyError
 
 STOCKS={"RST":100,"NVX":250,"AUR":75,"VTX":150,"LUX":400,"OME":50,"CRN":120,"ATL":200}
 
-def price(ticker,epoch):
-    digest=hashlib.sha256(f"rockstar:{ticker}:{epoch}".encode()).digest()
-    return max(1,STOCKS[ticker]*(80+int.from_bytes(digest[:2],"big")%41)//100)
+async def prices(c,epoch):
+    await c.execute("""CREATE TABLE IF NOT EXISTS rc_stock_prices (
+        ticker TEXT NOT NULL,epoch BIGINT NOT NULL,price INTEGER NOT NULL CHECK(price>0),
+        PRIMARY KEY(ticker,epoch))""")
+    for ticker,base in STOCKS.items():
+        for hour in (epoch-1,epoch):
+            if not await c.fetchval("SELECT price FROM rc_stock_prices WHERE ticker=$1 AND epoch=$2",ticker,hour):
+                await c.execute("INSERT INTO rc_stock_prices VALUES($1,$2,$3) ON CONFLICT DO NOTHING",ticker,hour,max(1,base*(80+secrets.randbelow(41))//100))
+    rows=await c.fetch("SELECT ticker,epoch,price FROM rc_stock_prices WHERE epoch BETWEEN $1 AND $2",epoch-1,epoch)
+    return {(r["ticker"],r["epoch"]):r["price"] for r in rows}
 
 class Stocks(commands.Cog):
     invest=app_commands.Group(name="invest",description="Trade fictional shares",guild_only=True)
@@ -30,7 +37,13 @@ class Stocks(commands.Cog):
                     quantity BIGINT NOT NULL CHECK(quantity BETWEEN 0 AND 1000000),
                     PRIMARY KEY(guild_id,user_id,ticker))""")
                 epoch=await c.fetchval("SELECT floor(extract(epoch FROM now())/3600)::bigint")
-                body=await action(db,c,i.guild_id,i.user.id,epoch)
+                await c.execute("""CREATE TABLE IF NOT EXISTS rc_stock_trades (
+                    id BIGINT PRIMARY KEY,guild_id BIGINT NOT NULL,user_id BIGINT NOT NULL,ticker TEXT NOT NULL,
+                    quantity BIGINT NOT NULL,price BIGINT NOT NULL,buy BOOLEAN NOT NULL,epoch BIGINT NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now())""")
+                await c.execute("ALTER TABLE rc_shares ADD COLUMN IF NOT EXISTS cost_basis BIGINT NOT NULL DEFAULT 0")
+                quotes=await prices(c,epoch)
+                body=await action(db,c,i.guild_id,i.user.id,epoch,quotes)
         except EconomyError as exc:
             body=str(exc)
         await i.followup.send(embed=discord.Embed(title="⭐ Rockstar Exchange",description=body,color=0xFFD700),ephemeral=True)
@@ -38,34 +51,35 @@ class Stocks(commands.Cog):
     @app_commands.command(description="View simulated stock prices")
     @app_commands.guild_only()
     async def market(self,interaction:discord.Interaction):
-        async def action(db,c,g,u,e):
-            return "\n".join(f"**{t}** — {price(t,e):,} RC" for t in STOCKS)
+        async def action(db,c,g,u,e,quotes):
+            return "\n".join(f"**{t}** — {quotes[t,e]:,} RC" for t in STOCKS)
         await self.run(interaction,action)
 
     @app_commands.command(description="View a fictional stock")
     @app_commands.guild_only()
     @app_commands.choices(ticker=[app_commands.Choice(name=t,value=t) for t in STOCKS])
     async def stock(self,interaction:discord.Interaction,ticker:app_commands.Choice[str]):
-        async def action(db,c,g,u,e):
+        async def action(db,c,g,u,e,quotes):
             t=ticker.value
-            return f"{t}: {price(t,e):,} RC per share. Previous hour: {price(t,e-1):,} RC."
+            return f"{t}: {quotes[t,e]:,} RC per share. Previous hour: {quotes[t,e-1]:,} RC."
         await self.run(interaction,action)
 
     async def trade(self,i,t,quantity,limit,buy):
-        async def action(db,c,g,u,e):
-            p=price(t,e)
+        async def action(db,c,g,u,e,quotes):
+            p=quotes[t,e]
             if (buy and p>limit) or (not buy and p<limit):
                 raise EconomyError(f"Price changed or limit not met. Current price: {p} RC.")
             await db.account(c,g,u)
             if buy:
                 await db.change(c,g,u,str(i.id),"stock:buy",-p*quantity)
-                await c.execute("""INSERT INTO rc_shares VALUES($1,$2,$3,$4)
-                    ON CONFLICT(guild_id,user_id,ticker) DO UPDATE SET quantity=rc_shares.quantity+EXCLUDED.quantity""",g,u,t,quantity)
+                await c.execute("""INSERT INTO rc_shares(guild_id,user_id,ticker,quantity,cost_basis) VALUES($1,$2,$3,$4,$5)
+                    ON CONFLICT(guild_id,user_id,ticker) DO UPDATE SET quantity=rc_shares.quantity+EXCLUDED.quantity,cost_basis=rc_shares.cost_basis+EXCLUDED.cost_basis""",g,u,t,quantity,p*quantity)
             else:
-                row=await c.fetchval("UPDATE rc_shares SET quantity=quantity-$4 WHERE guild_id=$1 AND user_id=$2 AND ticker=$3 AND quantity>=$4 RETURNING quantity",g,u,t,quantity)
+                row=await c.fetchval("UPDATE rc_shares SET cost_basis=cost_basis-cost_basis*$4/quantity,quantity=quantity-$4 WHERE guild_id=$1 AND user_id=$2 AND ticker=$3 AND quantity>=$4 AND quantity>0 RETURNING quantity",g,u,t,quantity)
                 if row is None:
                     raise EconomyError("Insufficient shares.")
-                await db.change(c,g,u,str(i.id),"stock:sell",p*quantity)
+                await db.payout(c,g,u,str(i.id),"stock:sell",p*quantity)
+            await c.execute("INSERT INTO rc_stock_trades(id,guild_id,user_id,ticker,quantity,price,buy,epoch) VALUES($1,$2,$3,$4,$5,$6,$7,$8)",i.id,g,u,t,quantity,p,buy,e)
             return f"{'Bought' if buy else 'Sold'} {quantity:,} {t} shares at {p:,} RC each."
         await self.run(i,action)
 
@@ -82,17 +96,25 @@ class Stocks(commands.Cog):
     @app_commands.command(description="View your fictional share portfolio")
     @app_commands.guild_only()
     async def portfolio(self,interaction:discord.Interaction):
-        async def action(db,c,g,u,e):
-            rows=await c.fetch("SELECT ticker,quantity FROM rc_shares WHERE guild_id=$1 AND user_id=$2 AND quantity>0 ORDER BY ticker",g,u)
-            total=sum(r["quantity"]*price(r["ticker"],e) for r in rows)
-            return "\n".join(f"{r['ticker']}: {r['quantity']:,} shares" for r in rows)+f"\nMarket value: {total:,} RC"
+        async def action(db,c,g,u,e,quotes):
+            rows=await c.fetch("SELECT ticker,quantity,cost_basis FROM rc_shares WHERE guild_id=$1 AND user_id=$2 AND quantity>0 ORDER BY ticker",g,u)
+            total=sum(r["quantity"]*quotes[r["ticker"],e] for r in rows)
+            return "\n".join(f"{r['ticker']}: {r['quantity']:,} shares" for r in rows)+f"\nMarket value: {total:,} RC\nRecorded cost basis: {sum(r['cost_basis'] for r in rows):,} RC (legacy holdings may lack basis)"
         await self.run(interaction,action)
 
     @invest.command(name="history",description="View recent stock transactions")
     async def history(self,interaction:discord.Interaction):
-        async def action(db,c,g,u,e):
-            rows=await c.fetch("SELECT kind,wallet_delta FROM rc_ledger WHERE guild_id=$1 AND user_id=$2 AND kind IN ('stock:buy','stock:sell') ORDER BY created_at DESC LIMIT 15",g,u)
-            return "\n".join(f"{r['kind']}: {r['wallet_delta']:+,} RC" for r in rows) or "No trades yet."
+        async def action(db,c,g,u,e,quotes):
+            rows=await c.fetch("SELECT ticker,quantity,price,buy FROM rc_stock_trades WHERE guild_id=$1 AND user_id=$2 ORDER BY created_at DESC LIMIT 15",g,u)
+            return "\n".join(f"{'Buy' if r['buy'] else 'Sell'} {r['quantity']:,} {r['ticker']} @ {r['price']:,} RC" for r in rows) or "No trades yet."
+        await self.run(interaction,action)
+
+    @app_commands.command(description="View simulated hourly market movements")
+    @app_commands.guild_only()
+    async def marketnews(self,interaction:discord.Interaction):
+        async def action(db,c,g,u,e,quotes):
+            moves=sorted(STOCKS,key=lambda t:abs(quotes[t,e]/quotes[t,e-1]-1),reverse=True)
+            return "\n".join(f"{t}: {quotes[t,e]:,} RC ({(quotes[t,e]/quotes[t,e-1]-1)*100:+.1f}%)" for t in moves)+"\nSimulated market only; no real-world news."
         await self.run(interaction,action)
 
 async def setup(bot):
