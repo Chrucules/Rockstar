@@ -2,6 +2,7 @@
 import os
 import asyncpg
 from utils.progression import SCHEMA as PROGRESSION_SCHEMA, record_ledger_badges
+from utils.admin_controls import SCHEMA as CONTROL_SCHEMA, restricted_activity
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS rc_accounts (
@@ -36,7 +37,7 @@ CREATE TABLE IF NOT EXISTS rc_cooldowns (
  available_at TIMESTAMPTZ NOT NULL,
  PRIMARY KEY(guild_id,user_id,reward)
 );
-""" + PROGRESSION_SCHEMA
+""" + PROGRESSION_SCHEMA + CONTROL_SCHEMA
 
 class EconomyError(Exception):
     pass
@@ -78,6 +79,13 @@ class Database:
 
     async def change(self,conn,guild,user,operation,kind,wallet_delta,bank_delta=0):
         row = await self.account(conn,guild,user)
+        outgoing,maintenance=restricted_activity(kind,wallet_delta,bank_delta)
+        if outgoing and await conn.fetchval("SELECT frozen FROM rc_account_controls WHERE guild_id=$1 AND user_id=$2",guild,user):
+            raise EconomyError("Outgoing economy transactions are frozen for this account.")
+        # A maintenance toggle takes effect for subsequent actions. Commands
+        # already in flight and existing game settlements may complete.
+        if maintenance and await conn.fetchval("SELECT maintenance FROM rc_economy_controls WHERE guild_id=$1",guild):
+            raise EconomyError("The economy is in maintenance mode. New spending and reward claims are paused.")
         if wallet_delta<0 and kind in ("coinflip:stake","dice:stake","slots:stake","rps:stake","blackjack:stake","mines:stake","poker:buyin","jackpot:stake"):
             await conn.execute("INSERT INTO rc_casino_settings(guild_id) VALUES($1) ON CONFLICT DO NOTHING",guild)
             enabled=await conn.fetchval("SELECT enabled FROM rc_casino_settings WHERE guild_id=$1 FOR SHARE",guild)
@@ -159,5 +167,7 @@ class Database:
                 guild,user,kind,float(seconds))
             if ready is None:
                 raise EconomyError("Reward is on cooldown.")
-            return await self.change(conn,guild,user,operation,kind,amount)
+            await self.payout(conn,guild,user,operation,kind,amount)
+            row=await self.account(conn,guild,user)
+            return row["wallet"],row["bank"]
 
