@@ -44,7 +44,7 @@ class RPSDuel(commands.Cog):
         for row in expired:
             if row["accepted"] and row["wager"]:
                 for uid in sorted((row["challenger"],row["opponent"])):
-                    await economy.db.change(c,row["guild_id"],uid,f"rps:{row['id']}:refund:{uid}","rps:result",row["wager"])
+                    await economy.db.payout(c,row["guild_id"],uid,f"rps:{row['id']}:refund:{uid}","rps:result",row["wager"])
             await c.execute("DELETE FROM rc_rps_duels WHERE id=$1",row["id"])
         await c.execute("DELETE FROM rc_rps_duels WHERE expires<=now() AND settled")
 
@@ -102,7 +102,7 @@ class RPSDuel(commands.Cog):
             if row["accepted"] and row["wager"]:
                 db=self.bot.get_cog("Economy").db
                 for uid in sorted((row["challenger"],row["opponent"])):
-                    await db.change(c,row["guild_id"],uid,f"rps:{row['id']}:refund:{uid}","rps:result",row["wager"])
+                    await db.payout(c,row["guild_id"],uid,f"rps:{row['id']}:refund:{uid}","rps:result",row["wager"])
             await c.execute("DELETE FROM rc_rps_duels WHERE id=$1",row["id"])
             return "Challenge cancelled."
         await self.run(interaction,action)
@@ -130,7 +130,7 @@ class RPSDuel(commands.Cog):
                 if row["wager"]:
                     payouts={row["challenger"]:row["wager"]*(1 if diff==0 else 2 if diff==1 else 0),row["opponent"]:row["wager"]*(1 if diff==0 else 2 if diff==2 else 0)}
                     for uid in sorted(payouts):
-                        await db.change(c,row["guild_id"],uid,f"rps:{row['id']}:result:{uid}","rps:result",payouts[uid])
+                        await db.payout(c,row["guild_id"],uid,f"rps:{row['id']}:result:{uid}","rps:result",payouts[uid])
                 await c.execute("UPDATE rc_rps_duels SET settled=true,expires=now()+interval '1 day' WHERE id=$1",row["id"])
             return "Move locked. Use /rpsduel result to check the outcome."
         await self.run(interaction,action)
