@@ -11,6 +11,9 @@
 - [ ] Set `ROCKSTAR_JOIN_CHANNEL_ID` and `ROCKSTAR_LEAVE_CHANNEL_ID` to
       appropriate channels in the test guild so welcome/leave can be tested
       without editing production defaults.
+- [ ] Set `ROCKSTAR_TEST_GUILD_ID` to the private test guild's ID for
+      guild-only command synchronization. Leave it unset in production.
+      Still use a separate Discord application/token for staging.
 - [ ] Keep one running bot replica and set the start command to `python bot.py`.
 - [ ] Enable the Discord privileged intents needed by the existing bot,
       and invite the test bot with the permissions and role hierarchy required
