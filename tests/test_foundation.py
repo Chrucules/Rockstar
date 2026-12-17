@@ -192,11 +192,11 @@ class FoundationTests(unittest.IsolatedAsyncioTestCase):
             bot.tree.sync=AsyncMock(return_value=[])
             async with bot:
                 await bot.setup_hook()
-                self.assertEqual(len(bot.cogs),26)
+                self.assertEqual(len(bot.cogs),27)
                 from cogs.giveaways import GiveawayView
                 self.assertTrue(any(isinstance(v,GiveawayView) and v.is_persistent() for v in bot.persistent_views))
                 self.assertIsNotNone(bot.get_cog("Economy").db.pool)
-                self.assertEqual(len(bot.tree.get_commands()),90)
+                self.assertEqual(len(bot.tree.get_commands()),92)
                 bot.tree.sync.assert_awaited_once_with()
                 self.assertEqual((await bot.get_cog("Economy").db.balance(1,999))["wallet"],1000)
 

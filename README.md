@@ -13,12 +13,13 @@ real money, purchasable currency, or redeemable for anything of monetary value.
 | Assets | Businesses, simulated stocks, shop, inventory, collectibles, gifting, trades and cosmetics |
 | Entertainment | 8-ball, would-you-rather, truth-or-dare, ship, number guessing, tic-tac-toe, connect four, hangman, Wordle-style guessing, trivia, quizzes, memes and fun-game stats |
 | Giveaways | Free entry, enter/leave buttons, live counts, automatic winner announcements, staff end/cancel/reroll, persistent across restarts |
+| Music | SoundCloud search and links, Bandcamp links, queue, pause/resume, skip, loop, shuffle, volume, buttons and idle disconnect |
 | Existing server tools | Moderation, autorole, welcome/leave, utilities, owner controls, safety backup/restore, eval, help |
 | Owner economy controls | Balance adjustments, account inspection, freeze, maintenance, game cancellation and read-only reconciliation |
 
 The interactive `/help` catalog is generated from loaded slash commands.
-The current release candidate registers 90 top-level commands/groups across
-26 cogs; command groups contain additional subcommands. No music/Lavalink,
+The current release candidate registers 92 top-level commands/groups across
+27 cogs; command groups contain additional subcommands. Music is optional; no
 roulette, crash, baccarat, XP leveling, or ticket system is included.
 
 ## Architecture
@@ -65,6 +66,10 @@ Python 3.12 and PostgreSQL are used by the integration tests.
    in the test guild. If unset the original configured channels remain in use.
    Set `ROCKSTAR_TEST_GUILD_ID` only for a staging bot to synchronize
    commands to a private guild instead of globally.
+   Optional music: configure ROCKSTAR_MUSIC_NODE_URL and
+   ROCKSTAR_MUSIC_NODE_PASSWORD (or LAVALINK_PASSWORD) for a Lavalink 4.3+
+   node. Enable SoundCloud and Bandcamp; disable arbitrary HTTP and local sources.
+   Music queues are in-memory and reset on restart.
 3. Start the bot: `python bot.py`.
 
 For unit tests and disposable database integration tests, set

@@ -11,6 +11,7 @@ CATEGORIES = (
     ("Assets", ("Businesses","Stocks","Shop","Cosmetics"),"💎"),
     ("Entertainment", ("Entertainment","FunGames"),"🎮"),
     ("Giveaways", ("Giveaways",),"🎉"),
+    ("Music", ("Music",),"🎵"),
     ("Owner", ("Owner","Eval","EconomyAdmin"),"👑"),
 )
 PAGE_SIZE=9
@@ -41,7 +42,6 @@ def catalog(bot,owner):
     other=[]
     for name,cog in bot.cogs.items():
         if name not in mapped:
-            # No separate legacy music category. Disabled cogs are not listed.
             for entry in cog.get_app_commands():
                 for c in flatten(entry):
                     other.append((c.qualified_name,c.description))

@@ -1,0 +1,76 @@
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+import discord
+from cogs.music import Music, MusicControls, duration, source_query, music_embed, queue_embed
+
+
+class MusicTests(unittest.IsolatedAsyncioTestCase):
+    def test_source_search_and_url_allowlist(self):
+        self.assertEqual(source_query("Rockstar by DaBaby"), "scsearch:Rockstar by DaBaby")
+        for url in ("https://soundcloud.com/artist/track", "https://artist.bandcamp.com/track/song"):
+            self.assertEqual(source_query(url), url)
+        for query in ("https://127.0.0.1/test", "http://soundcloud.com/artist/track",
+                      "https://soundcloud.com.evil.org/track", "https://soundcloud.com@evil.org/track",
+                      "https://soundcloud.com:8080/track", "file:///etc/passwd",
+                      "ytsearch:foo", "scsearch:foo", "https://youtube.com/watch?v=1", "", "x"*501):
+            with self.subTest(query=query), self.assertRaises(ValueError):
+                source_query(query)
+
+    def test_duration_and_branding(self):
+        self.assertEqual(duration(61000), "1:01")
+        self.assertEqual(duration(3661000), "1:01:01")
+        self.assertEqual(music_embed("Music", "Test").footer.text,
+                         "⭐ Rockstar Music\nPowered by Paran LLC")
+        self.assertEqual(music_embed("Music", "Test").colour.value, 0xFFD700)
+
+    async def test_buttons_route_to_same_controls(self):
+        cog = Music(None)
+        cog.control = AsyncMock()
+        session = object()
+        view = MusicControls(cog, 1, session)
+        self.addCleanup(view.stop)
+        interaction = SimpleNamespace(guild_id=1)
+        for button, expected in zip(view.children, ["toggle", "skip", "stop", "queue"]):
+            await button.callback(interaction)
+            cog.control.assert_awaited_with(interaction, expected, session=session)
+
+    async def test_control_requires_same_voice_session(self):
+        cog = Music(None)
+        cog.available = Mock(return_value=True)
+        cog.voice_channel = Mock(side_effect=ValueError("Join the voice channel"))
+        cog.reply = AsyncMock()
+        interaction = SimpleNamespace(guild_id=1, user=SimpleNamespace(id=1),
+                                      response=SimpleNamespace(defer=AsyncMock()))
+        await cog.control(interaction, "skip")
+        cog.reply.assert_awaited_once_with(interaction, "Join the voice channel")
+
+    async def test_pause_skip_stop_and_old_panel(self):
+        cog = Music(None)
+        player = SimpleNamespace(paused=False, loop=1, starting=False, current=object(), queue=[object()],
+                                 set_pause=AsyncMock(), skip=AsyncMock(), set_loop=Mock())
+        vc = SimpleNamespace(disconnect=AsyncMock())
+        i = SimpleNamespace(guild_id=1, guild=SimpleNamespace(voice_client=vc), user=SimpleNamespace(id=1),
+                            response=SimpleNamespace(defer=AsyncMock()))
+        cog.available = Mock(return_value=True)
+        cog.voice_channel = Mock()
+        cog.player = Mock(return_value=player)
+        cog.reply = AsyncMock()
+        await cog.control(i, "toggle", session=object())
+        player.set_pause.assert_not_awaited()
+        await cog.control(i, "toggle", session=player)
+        player.set_pause.assert_awaited_once_with(True)
+        await cog.control(i, "skip", session=player)
+        player.set_loop.assert_called_with(0)
+        player.skip.assert_awaited_once()
+        await cog.control(i, "stop", session=player)
+        self.assertEqual(player.queue, [])
+        vc.disconnect.assert_awaited_once_with(force=True)
+
+    async def test_disabled_node_does_not_attempt_voice(self):
+        cog = Music(None)
+        cog.reply = AsyncMock()
+        cog.voice_channel = Mock()
+        await cog.play.callback(cog, object(), "test")
+        cog.voice_channel.assert_not_called()
+        cog.reply.assert_awaited_once()
