@@ -81,7 +81,7 @@ class AudiusMusicTests(unittest.IsolatedAsyncioTestCase):
         await buffer.put(audio)
         await buffer.put(None)
         source = ManagedPCM(discord.FFmpegPCMAudio(buffer, pipe=True,
-            before_options="-nostdin -loglevel error -protocol_whitelist pipe -f mp3", options="-vn"), buffer, .5)
+            before_options="-nostdin -loglevel error -protocol_whitelist pipe,fd -f mp3", options="-vn"), buffer, .5)
         try:
             frame = await asyncio.wait_for(asyncio.to_thread(source.read), 10)
             self.assertEqual(len(frame), 3840)

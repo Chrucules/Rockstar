@@ -262,7 +262,7 @@ async def probe_audio():
                 response.release()
                 await client.close()
             proc = await asyncio.create_subprocess_exec(
-                "ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "pipe", "-f", "mp3", "-i", "pipe:0",
+                "ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "pipe,fd", "-f", "mp3", "-i", "pipe:0",
                 "-t", "0.3", "-vn", "-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1",
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
             )
@@ -374,7 +374,7 @@ class NativePlayer:
             try:
                 client, response, first = await open_stream(track)
                 buffer = AudioBuffer()
-                source = ManagedPCM(discord.FFmpegPCMAudio(buffer, pipe=True, before_options="-nostdin -loglevel error -protocol_whitelist pipe -f mp3",
+                source = ManagedPCM(discord.FFmpegPCMAudio(buffer, pipe=True, before_options="-nostdin -loglevel error -protocol_whitelist pipe,fd -f mp3",
                     options="-vn", stderr=subprocess.DEVNULL), buffer, self.volume / 100)
                 self.feed_task = asyncio.create_task(buffer.feed(client, response, first))
                 self.source = source
