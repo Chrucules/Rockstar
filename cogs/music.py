@@ -323,6 +323,14 @@ class Music(commands.Cog):
     @app_commands.guild_only()
     @app_commands.describe(query="Song name and artist, or supported music link")
     async def play(self, interaction: discord.Interaction, query: str):
+        await self.play_song(interaction, query)
+
+    @music.command(name="play", description="Play or queue a song from SoundCloud or Bandcamp")
+    @app_commands.describe(query="Song name and artist, or supported music link")
+    async def group_play(self, interaction: discord.Interaction, query: str):
+        await self.play_song(interaction, query)
+
+    async def play_song(self, interaction, query):
         if not self.available():
             await self.reply(interaction, NO_MUSIC)
             return

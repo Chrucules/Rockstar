@@ -13,7 +13,7 @@ real money, purchasable currency, or redeemable for anything of monetary value.
 | Assets | Businesses, simulated stocks, shop, inventory, collectibles, gifting, trades and cosmetics |
 | Entertainment | 8-ball, would-you-rather, truth-or-dare, ship, number guessing, tic-tac-toe, connect four, hangman, Wordle-style guessing, trivia, quizzes, memes and fun-game stats |
 | Giveaways | Free entry, enter/leave buttons, live counts, automatic winner announcements, staff end/cancel/reroll, persistent across restarts |
-| Music | SoundCloud search and links, Bandcamp links, queue, pause/resume, skip, loop, shuffle, volume, buttons and idle disconnect |
+| Music | Song search via /play or /music play, SoundCloud and Bandcamp links, queue, pause/resume, skip, loop, shuffle, volume, buttons and idle disconnect |
 | Existing server tools | Moderation, autorole, welcome/leave, utilities, owner controls, safety backup/restore, eval, help |
 | Owner economy controls | Balance adjustments, account inspection, freeze, maintenance, game cancellation and read-only reconciliation |
 

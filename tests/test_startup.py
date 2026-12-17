@@ -38,6 +38,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Owner",owner)
         self.assertIn("Giveaways",public)
         self.assertIn("Music",public)
+        self.assertTrue({"play", "music play"} <= {name for name, _ in public["Music"][1]})
         self.assertTrue(any(name=="economyadmin freeze" for name,_ in owner["Owner"][1]))
         view=HelpView(1,owner)
         self.addCleanup(view.stop)

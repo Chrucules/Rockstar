@@ -74,3 +74,12 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
         await cog.play.callback(cog, object(), "test")
         cog.voice_channel.assert_not_called()
         cog.reply.assert_awaited_once()
+
+    async def test_play_alias_uses_same_playback_handler(self):
+        cog = Music(None)
+        cog.play_song = AsyncMock()
+        interaction = object()
+        await cog.play.callback(cog, interaction, "Good Looking")
+        await cog.group_play.callback(cog, interaction, "Good Looking")
+        self.assertEqual(cog.play_song.await_count, 2)
+        cog.play_song.assert_awaited_with(interaction, "Good Looking")
