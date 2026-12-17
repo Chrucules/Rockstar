@@ -164,7 +164,7 @@ class GiveawayIntegrationTests(unittest.IsolatedAsyncioTestCase):
         await view.children[0].callback(interaction(30))
         await view.children[1].callback(interaction(30))
         await restarted.store.finish(100,1,"end")
-        await restarted.deliver(100)
+        await asyncio.gather(restarted.deliver(100),cog.deliver(100))
         self.assertIsNone(message.edit.call_args.kwargs["view"])
         self.assertIn("<@20>",channel.send.call_args.args[0])
         await restarted.deliver(100)

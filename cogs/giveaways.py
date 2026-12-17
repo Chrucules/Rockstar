@@ -95,46 +95,55 @@ class Giveaways(commands.Cog):
         # One publisher per process; revisions prevent a stale count being
         # marked clean if another entry arrives during a Discord request.
         async with self.delivery_lock:
-            row=await self.store.snapshot(mid)
-            if row is None:
-                return
-            if row["synced_revision"]>=row["revision"] and row["announced_draw"]>=row["draw_number"]:
-                return
-            try:
-                channel=self.bot.get_channel(row["channel_id"]) or await self.bot.fetch_channel(row["channel_id"])
-            except discord.NotFound:
-                # Deleted channels cannot receive further updates.
-                await self.store.mark_synced(mid,row["revision"])
-                await self.store.mark_announced(mid,row["draw_number"])
-                return
-            except discord.HTTPException:
-                log.warning("Giveaway channel unavailable: %s",mid)
-                return
-            if row["synced_revision"]<row["revision"]:
-                try:
-                    msg=channel.get_partial_message(mid)
-                    await msg.edit(embed=giveaway_embed(row),
-                        view=GiveawayView(self) if row["status"]=="active" else None,
-                        allowed_mentions=NO_MENTIONS)
-                except discord.NotFound:
-                    # The original message was deleted. Final announcements can
-                    # still be posted to the surviving channel.
-                    pass
-                except discord.HTTPException:
-                    log.warning("Giveaway message update failed: %s",mid)
+            # Guard against overlapping Railway containers as well as local
+            # concurrent callbacks. DB mutations use separate connections.
+            async with self.store.pool.acquire() as lock_conn,lock_conn.transaction():
+                if not await lock_conn.fetchval("SELECT pg_try_advisory_xact_lock($1::bigint)",mid):
                     return
-                await self.store.mark_synced(mid,row["revision"])
-            if row["announced_draw"]<row["draw_number"]:
-                if row["winners"]:
-                    mentions=" ".join(f"<@{uid}>" for uid in row["winners"])
-                    link=f"https://discord.com/channels/{row['guild_id']}/{row['channel_id']}/{mid}"
-                    try:
-                        await channel.send(f"🎉 Congratulations {mentions}! You won the giveaway! {link}",
-                            allowed_mentions=discord.AllowedMentions(users=True,roles=False,everyone=False,replied_user=False))
-                    except discord.HTTPException:
-                        log.warning("Giveaway winner announcement failed: %s",mid)
-                        return
-                await self.store.mark_announced(mid,row["draw_number"])
+                await self._deliver_locked(mid)
+
+    async def _deliver_locked(self,mid):
+        row=await self.store.snapshot(mid)
+        if row is None:
+            return
+        if row["synced_revision"]>=row["revision"] and row["announced_draw"]>=row["draw_number"]:
+            return
+        try:
+            channel=self.bot.get_channel(row["channel_id"]) or await self.bot.fetch_channel(row["channel_id"])
+        except discord.NotFound:
+            # Deleted channels cannot receive further updates.
+            await self.store.mark_synced(mid,row["revision"])
+            await self.store.mark_announced(mid,row["draw_number"])
+            return
+        except discord.HTTPException:
+            log.warning("Giveaway channel unavailable: %s",mid)
+            return
+        if row["synced_revision"]<row["revision"]:
+            try:
+                msg=channel.get_partial_message(mid)
+                await msg.edit(embed=giveaway_embed(row),
+                    view=GiveawayView(self) if row["status"]=="active" else None,
+                    allowed_mentions=NO_MENTIONS)
+            except discord.NotFound:
+                # The original message was deleted. Final announcements can
+                # still be posted to the surviving channel.
+                pass
+            except discord.HTTPException:
+                log.warning("Giveaway message update failed: %s",mid)
+                return
+            await self.store.mark_synced(mid,row["revision"])
+        if row["announced_draw"]<row["draw_number"]:
+            if row["winners"]:
+                mentions=" ".join(f"<@{uid}>" for uid in row["winners"])
+                link=f"https://discord.com/channels/{row['guild_id']}/{row['channel_id']}/{mid}"
+                try:
+                    await channel.send(f"🎉 Congratulations {mentions}! You won the giveaway! {link}",
+                        nonce=f"{mid}:{row['draw_number']}",
+                        allowed_mentions=discord.AllowedMentions(users=True,roles=False,everyone=False,replied_user=False))
+                except discord.HTTPException:
+                    log.warning("Giveaway winner announcement failed: %s",mid)
+                    return
+            await self.store.mark_announced(mid,row["draw_number"])
 
     @tasks.loop(seconds=10)
     async def process(self):
