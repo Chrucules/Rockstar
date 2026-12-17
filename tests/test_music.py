@@ -72,7 +72,7 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
         cog = Music(None)
         cog.reply = AsyncMock()
         cog.voice_channel = Mock()
-        await cog.play.callback(cog, object(), "test")
+        await cog.play.callback(cog, object(), "test", "audius")
         cog.voice_channel.assert_not_called()
         cog.reply.assert_awaited_once()
 
@@ -107,7 +107,7 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
             load_type=lavalink.LoadType.ERROR, tracks=[])))
         response = SimpleNamespace(defer=AsyncMock(), is_done=Mock(return_value=True))
         i = SimpleNamespace(guild_id=1, response=response, followup=SimpleNamespace(send=AsyncMock()))
-        await cog.play_song(i, "song")
+        await cog.play_song(i, "song", "soundcloud")
         call = i.followup.send.await_args.kwargs
         self.assertIn("music provider", call["embed"].description)
         self.assertNotIn("view", call)

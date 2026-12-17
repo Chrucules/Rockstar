@@ -14,10 +14,12 @@ import lavalink
 import config
 from utils.embeds import branded_embed
 from utils.audius_music import NativePlayer, search_tracks, probe_audio, matches_query
+from utils.music_links import resolve_listen_request
 
 log = logging.getLogger(__name__)
 QUEUE_LIMIT = 100
 NO_MUSIC = "Music is temporarily unavailable. Try again shortly."
+WATCH_TOGETHER_ID = 880218394199220334
 
 
 def music_embed(title, description):
@@ -191,6 +193,56 @@ class MusicControls(discord.ui.View):
             await interaction.response.send_message("This music panel is no longer active.", ephemeral=True)
             return False
         return True
+
+
+class ListeningLinks(discord.ui.View):
+    """Launch only official service players; no arbitrary download or audio relay."""
+    def __init__(self, request):
+        super().__init__(timeout=600)
+        if request.spotify:
+            self.add_item(discord.ui.Button(
+                label="Search Spotify" if request.kind == "search" else "Open Spotify",
+                url=request.spotify))
+        if request.youtube:
+            self.add_item(discord.ui.Button(
+                label="Search YouTube" if request.kind == "search" else "Open YouTube",
+                url=request.youtube))
+            self.add_item(discord.ui.Button(label="Watch Together", style=discord.ButtonStyle.primary, custom_id="rockstar:music:watch"))
+            self.children[-1].callback = self.watch
+
+    async def watch(self, interaction):
+        if not config.BOT_ENABLED and interaction.user.id != config.OWNER_ID:
+            await interaction.response.send_message("Rockstar is currently disabled.", ephemeral=True)
+            return
+        # Never create a server invite just from a song search. Only a direct
+        # button press by an entitled voice member creates a limited invitation.
+        guild = interaction.guild
+        voice = getattr(interaction.user, "voice", None)
+        channel = getattr(voice, "channel", None)
+        fallback = ("Join a voice channel, open the Activities menu, and select **Watch Together**. "
+                    "Search for your song or paste the YouTube video link there.")
+        if guild is None or not isinstance(channel, discord.VoiceChannel):
+            await interaction.response.send_message(fallback, ephemeral=True)
+            return
+        perms = channel.permissions_for(interaction.user)
+        bot_perms = channel.permissions_for(guild.me)
+        if not perms.connect or not perms.use_embedded_activities or not perms.create_instant_invite or not bot_perms.create_instant_invite:
+            await interaction.response.send_message(fallback, ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            invite = await channel.create_invite(
+                max_age=300, max_uses=1, unique=True, temporary=False,
+                target_type=discord.InviteTarget.embedded_application,
+                target_application_id=WATCH_TOGETHER_ID,
+                reason="Rockstar Music: member requested Watch Together")
+        except discord.HTTPException:
+            await interaction.followup.send(fallback, ephemeral=True)
+            return
+        await interaction.followup.send(
+            f"[Start Watch Together]({invite.url})\nThis private, single-use invite expires in five minutes. "
+            "Once open, enter the song name or video link. Other voice-channel members can join the activity.",
+            ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 
 class Music(commands.Cog):
@@ -403,26 +455,45 @@ class Music(commands.Cog):
                     except Exception:
                         log.warning("Music empty-channel disconnect failed")
 
-    @app_commands.command(name="play", description="Play or queue a public song or music link")
+    @app_commands.command(name="play", description="Find a song, open Spotify/YouTube, or queue supported voice audio")
     @app_commands.guild_only()
     @app_commands.describe(query="Song name and artist, or supported music link", source="Choose a search provider")
-    @app_commands.choices(source=[app_commands.Choice(name="Automatic", value="auto"), app_commands.Choice(name="Audius", value="audius"), app_commands.Choice(name="SoundCloud", value="soundcloud")])
+    @app_commands.choices(source=[app_commands.Choice(name="Spotify + YouTube", value="auto"), app_commands.Choice(name="Spotify", value="spotify"), app_commands.Choice(name="YouTube", value="youtube"), app_commands.Choice(name="Audius voice playback", value="audius"), app_commands.Choice(name="SoundCloud voice playback", value="soundcloud")])
     async def play(self, interaction: discord.Interaction, query: str, source: str = "auto"):
         if source == "auto":
             await self.play_song(interaction, query)
         else:
             await self.play_song(interaction, query, source)
 
-    @music.command(name="play", description="Play or queue a public song or music link")
+    @music.command(name="play", description="Find a song, open Spotify/YouTube, or queue supported voice audio")
     @app_commands.describe(query="Song name and artist, or supported music link", source="Choose a search provider")
-    @app_commands.choices(source=[app_commands.Choice(name="Automatic", value="auto"), app_commands.Choice(name="Audius", value="audius"), app_commands.Choice(name="SoundCloud", value="soundcloud")])
+    @app_commands.choices(source=[app_commands.Choice(name="Spotify + YouTube", value="auto"), app_commands.Choice(name="Spotify", value="spotify"), app_commands.Choice(name="YouTube", value="youtube"), app_commands.Choice(name="Audius voice playback", value="audius"), app_commands.Choice(name="SoundCloud voice playback", value="soundcloud")])
     async def group_play(self, interaction: discord.Interaction, query: str, source: str = "auto"):
         if source == "auto":
             await self.play_song(interaction, query)
         else:
             await self.play_song(interaction, query, source)
 
+    async def listening_panel(self, interaction, request):
+        details = []
+        if request.spotify:
+            details.append("**Spotify:** Open the song, playlist, or search results in Spotify. To listen together, connect Spotify to Discord and use Listen Along (Premium is required for listeners).")
+        if request.youtube:
+            details.append("**YouTube:** Open the video/playlist or use Watch Together in a voice channel. Search for your song or paste a video link inside the activity.")
+        details.append("These use the official players. They do not send Spotify or YouTube audio through Rockstar or import tracks into its voice queue.")
+        title = discord.utils.escape_markdown(request.title)[:180]
+        await self.reply(interaction, embed=music_embed(title, "\n\n".join(details)),
+                         view=ListeningLinks(request), ephemeral=False)
+
     async def play_song(self, interaction, query, source="auto"):
+        try:
+            request = resolve_listen_request(query, source)
+        except ValueError as exc:
+            await self.reply(interaction, str(exc))
+            return
+        if request:
+            await self.listening_panel(interaction, request)
+            return
         if not self.available():
             await self.reply(interaction, NO_MUSIC)
             return
@@ -587,9 +658,10 @@ class Music(commands.Cog):
         audius = "Audio verified" if self.audius_verified else ("Ready; audio not verified" if self.native_ready else "Unavailable")
         node = "Connected" if self.node_available() else "Unavailable"
         await self.reply(interaction, embed=music_embed("Music sources",
-            f"**Audius** — {audius}\nSearch by title/artist or use a direct public track link.\n\n"
+            f"**Spotify / YouTube** — Official search and track/playlist links, Listen Along / Watch Together. No direct bot voice playback.\n\n"
+            f"**Audius** — {audius}\nSelect Audius for native voice playback of eligible public tracks.\n\n"
             f"**SoundCloud / Bandcamp** — {node}\nLinks and SoundCloud search may fail if the provider rejects playback. "
-            "Spotify and Apple Music links are not direct audio sources."))
+            "Playback availability depends on the original provider."))
 
     @music.command(name="pause", description="Pause the current song")
     async def pause(self, interaction: discord.Interaction):

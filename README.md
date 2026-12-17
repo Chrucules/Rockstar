@@ -13,7 +13,7 @@ real money, purchasable currency, or redeemable for anything of monetary value.
 | Assets | Businesses, simulated stocks, shop, inventory, collectibles, gifting, trades and cosmetics |
 | Entertainment | 8-ball, would-you-rather, truth-or-dare, ship, number guessing, tic-tac-toe, connect four, hangman, Wordle-style guessing, trivia, quizzes, memes and fun-game stats |
 | Giveaways | Free entry, enter/leave buttons, live counts, automatic winner announcements, staff end/cancel/reroll, persistent across restarts |
-| Music | Public Audius search and direct track links through native Discord voice; optional SoundCloud and Bandcamp links via Lavalink; queue, pause/resume, skip, loop, shuffle, volume, buttons and idle disconnect |
+| Music | Official Spotify/YouTube search, track/playlist links and Watch Together launch; public Audius search and direct track links through native Discord voice; optional SoundCloud and Bandcamp links via Lavalink; queue, pause/resume, skip, loop, shuffle, volume, buttons and idle disconnect |
 | Existing server tools | Moderation, autorole, welcome/leave, utilities, owner controls, safety backup/restore, eval, help |
 | Owner economy controls | Balance adjustments, account inspection, freeze, maintenance, game cancellation and read-only reconciliation |
 
@@ -71,6 +71,10 @@ Python 3.12 and PostgreSQL are used by the integration tests.
    node. Enable SoundCloud and Bandcamp; disable arbitrary HTTP and local sources.
    Music queues are in-memory and reset on restart. Native Audius playback
    requires Discord.py voice extras, FFmpeg and libopus (see railpack.json).
+   By default /play returns official Spotify/YouTube listening links. It can launch
+   Discord Watch Together; Spotify Listen Along uses connected Spotify accounts.
+   Neither service sends audio to Rockstar or imports a voice-player queue.
+   Select Audius or SoundCloud explicitly for bot-native voice playback.
    Audius uses the official public API, excludes restricted tracks and
    streams through a bounded memory pipe. No arbitrary user HTTP URLs or
    Lavalink HTTP sources are enabled. Switching between native Audius
