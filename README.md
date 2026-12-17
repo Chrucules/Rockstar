@@ -86,6 +86,15 @@ Python 3.12 and PostgreSQL are used by the integration tests.
    streams through a bounded memory pipe. No arbitrary user HTTP URLs or
    Lavalink HTTP sources are enabled. Switching between native Audius
    and Lavalink providers requires finishing or stopping the existing queue.
+   /music voicetest sends a quiet two-second original tone into a voice
+   channel, independent of any music service. The resolver distinguishes
+   unsupported audio formats, access rejection, and missing recordings.
+   Command handling lives in cogs/music.py; source selection in
+   utils/music_resolver.py; recording metadata in utils/recording_match.py;
+   native playback in utils/audius_music.py.
+   SoundCloud migrated to AAC HLS; the included Lavalink adapter may not
+   support all provider formats. An authorized SoundCloud app would require
+   a separately approved modern streaming integration.
    SoundCloud may reject track loading or playback; Audius is the primary
    song-search provider, not a guaranteed catalog of mainstream music.
 3. Start the bot: `python bot.py`.

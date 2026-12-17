@@ -64,7 +64,7 @@ class RecordingMatchTests(unittest.IsolatedAsyncioTestCase):
         cog.listening_panel = AsyncMock()
         interaction = SimpleNamespace(guild_id=1, response=SimpleNamespace(defer=AsyncMock()))
         search = AsyncMock(return_value=[track()])
-        with patch.dict(cog.play_song.__func__.__globals__, {"search_tracks": search}):
+        with patch("utils.music_resolver.search_tracks", search):
             await cog.play_song(interaction, "Great Song by Artist Name")
             search.assert_awaited_once_with("Great Song by Artist Name", None)
         cog.enqueue.assert_awaited_once()
@@ -82,7 +82,7 @@ class RecordingMatchTests(unittest.IsolatedAsyncioTestCase):
         cog.recordings.identify = AsyncMock(return_value=recording)
         i = SimpleNamespace(guild_id=1, response=SimpleNamespace(defer=AsyncMock()))
         search = AsyncMock(return_value=[track()])
-        with patch.dict(cog.play_song.__func__.__globals__, {"search_tracks": search}):
+        with patch("utils.music_resolver.search_tracks", search):
             await cog.play_song(i, "https://open.spotify.com/track/0123456789abcdefghijkl")
             search.assert_awaited_once_with(recording.query, recording)
         cog.enqueue.assert_awaited_once()

@@ -13,9 +13,11 @@ import lavalink
 
 import config
 from utils.embeds import branded_embed
-from utils.audius_music import NativePlayer, search_tracks, probe_audio, matches_query
+from utils.audius_music import NativePlayer, search_tracks, probe_audio
 from utils.music_links import resolve_listen_request
-from utils.recording_match import MusicBrainz, choose_matches, parse_playlist, MAX_CSV_BYTES
+from utils.recording_match import MusicBrainz, parse_playlist, MAX_CSV_BYTES
+from utils.music_resolver import source_query, prepare_request, identify_request, resolve_tracks
+from utils.voice_diagnostics import play_test_tone
 
 log = logging.getLogger(__name__)
 QUEUE_LIMIT = 100
@@ -26,27 +28,6 @@ WATCH_TOGETHER_ID = 880218394199220334
 def music_embed(title, description):
     return branded_embed(title=title, description=description, section="Music")
 
-
-def source_query(query):
-    """Accept a song search or an HTTPS link from a supported public source."""
-    query = query.strip()
-    if not query or len(query) > 500:
-        raise ValueError("Enter a song name or supported link (up to 500 characters).")
-    if any(ord(c) < 32 for c in query):
-        raise ValueError("Enter a valid song name or link.")
-    if "://" in query or query.lower().startswith(("http:", "https:", "file:", "scsearch:", "ytsearch:", "audsearch:")):
-        try:
-            url = urlsplit(query)
-            host = (url.hostname or "").lower()
-            allowed = (host in {"soundcloud.com", "www.soundcloud.com", "m.soundcloud.com", "audius.co", "www.audius.co"}
-                       or host == "bandcamp.com" or host.endswith(".bandcamp.com"))
-            if (url.scheme != "https" or not allowed or url.username or url.password
-                    or url.port not in (None, 443) or not url.path.strip("/")):
-                raise ValueError()
-        except ValueError:
-            raise ValueError("Use an Audius, SoundCloud or Bandcamp HTTPS link, or search by song name.") from None
-        return query
-    return "scsearch:" + query
 
 
 def duration(ms):
@@ -86,7 +67,7 @@ def now_embed(player):
 class QueuedPlayer(lavalink.DefaultPlayer):
     @property
     def starting(self):
-        # Lavalink.py 5.10 stores the accepted track until TrackStartEvent.
+        # Lavalink.py stores the accepted track until TrackStartEvent.
         return self._next is not None
 
     async def play_track(self, *args, **kwargs):
@@ -499,83 +480,25 @@ class Music(commands.Cog):
 
     async def play_song(self, interaction, query, source="auto"):
         try:
-            request = resolve_listen_request(query, source)
-            # Search text is always bot voice playback; official link panels have
-            # their own command. Link metadata comes from MusicBrainz, not Spotify.
-            if request and request.kind == "search":
-                request = None
-            if request and request.kind not in {"track", "video"}:
-                raise ValueError("Direct Spotify/YouTube playlist and album imports are unavailable. Use /music importplaylist with your song list CSV.")
-        except ValueError as exc:
-            await self.reply(interaction, str(exc))
-            return
-        if not self.available():
-            await self.reply(interaction, NO_MUSIC)
-            return
-        try:
-            if not request:
-                query = source_query(query)
+            request = prepare_request(query, source)
+            if not self.available():
+                await self.reply(interaction, NO_MUSIC)
+                return
             self.voice_channel(interaction)
         except ValueError as exc:
             await self.reply(interaction, str(exc))
             return
         await interaction.response.defer(thinking=True)
         try:
-            recording = None
-            if request:
-                try:
-                    recording = await self.recordings.identify(request.spotify or request.youtube)
-                except Exception as exc:
-                    log.warning("Recording metadata lookup failed: %s", type(exc).__name__)
-                    raise ValueError("Could not identify this link. Try /play title by artist.") from None
-                if recording is None:
-                    raise ValueError("No independent recording metadata found for that link. Try /play title by artist.")
-                query = source_query(recording.query)
+            request = await identify_request(request, self.recordings)
+            # Search outside the voice lock. Check the current backend again at enqueue.
+            player = self.player(interaction.guild_id)
+            backend_in_use = None
+            if player and (player.current or player.queue or player.starting):
+                backend_in_use = "audius" if isinstance(player, NativePlayer) else "lavalink"
+            tracks, backend = await resolve_tracks(request, native_ready=self.native_ready,
+                                                   node=self.node, queue_backend=backend_in_use)
             async with self.lock(interaction.guild_id):
-                self.voice_channel(interaction)
-                player = self.player(interaction.guild_id)
-                text_search = query.startswith("scsearch:")
-                raw_query = query[len("scsearch:"):] if text_search else query
-                audius_link = not text_search and urlsplit(query).hostname in {"audius.co", "www.audius.co"}
-                tracks = []
-                backend = "lavalink"
-                # Explicit links never change providers. Searches prefer official Audius streams.
-                if audius_link or (text_search and source != "soundcloud" and self.native_ready and
-                                    (source == "audius" or player is None or isinstance(player, NativePlayer) or not player.current)):
-                    if not self.native_ready:
-                        raise ValueError("Audius voice playback is unavailable right now.")
-                    try:
-                        tracks = await search_tracks(raw_query, recording)
-                    except ValueError:
-                        raise
-                    except Exception as exc:
-                        log.warning("Audius search failed: %s", type(exc).__name__)
-                        if audius_link or source == "audius":
-                            raise ValueError("Audius could not retrieve that track. Try again or choose another provider.") from None
-                    if tracks:
-                        tracks = tracks[:1]
-                        backend = "audius"
-                    elif audius_link or source == "audius":
-                        raise ValueError("No matching public Audius track found. Paid, private, and restricted tracks aren't played.")
-                elif text_search and source == "audius":
-                    raise ValueError("Audius voice playback is unavailable right now.")
-                if not tracks:
-                    if not self.node_available():
-                        raise ValueError("No matching Audius track found and the other audio node is unavailable.")
-                    if isinstance(player, NativePlayer) and (player.current or player.queue):
-                        raise ValueError("No matching Audius track found. Finish or stop this Audius queue to switch providers.")
-                    result = await self.node.get_tracks("scsearch:" + raw_query.replace(" by ", " ", 1) if text_search else query)
-                    if result.load_type == lavalink.LoadType.ERROR:
-                        log.warning("Music source could not load a track")
-                        await self.reply(interaction, "The music provider couldn't load that track. Try an Audius track or a different Bandcamp link.")
-                        return
-                    tracks = [track for track in result.tracks if track.source_name in {"soundcloud", "bandcamp"}]
-                    if text_search:
-                        tracks = choose_matches([track for track in tracks if matches_query(track, raw_query)], recording)
-                    if not tracks:
-                        raise ValueError("No matching playable track was found. Try a direct Audius or Bandcamp track link.")
-                    if result.load_type != lavalink.LoadType.PLAYLIST:
-                        tracks = tracks[:1]
                 tracks = await self.enqueue(interaction, tracks, backend)
                 await self.reply(interaction, embed=music_embed("Added to queue", track_label(tracks[0]) if len(tracks) == 1 else f"Added {len(tracks)} tracks."), ephemeral=False)
         except ValueError as exc:
@@ -726,6 +649,38 @@ class Music(commands.Cog):
         except Exception as exc:
             log.warning("Music control failed: %s", type(exc).__name__)
             await self.reply(interaction, "Couldn't complete that music action. Try again.")
+
+    @music.command(name="voicetest", description="Play a short original test tone to verify Discord voice")
+    @app_commands.checks.cooldown(1, 30.0, key=lambda i: i.guild_id)
+    async def voicetest(self, interaction: discord.Interaction):
+        if not self.native_ready:
+            await self.reply(interaction, "Native Discord voice is not ready.")
+            return
+        try:
+            self.voice_channel(interaction)
+        except ValueError as exc:
+            await self.reply(interaction, str(exc))
+            return
+        await interaction.response.defer(thinking=True)
+        try:
+            async with self.lock(interaction.guild_id):
+                channel = self.voice_channel(interaction)
+                if interaction.guild.voice_client:
+                    raise ValueError("Use /music stop first so the test does not interrupt playback.")
+                perms = channel.permissions_for(interaction.guild.me)
+                if not perms.connect or not perms.speak:
+                    raise ValueError("Rockstar needs Connect and Speak permissions.")
+                voice = await channel.connect(self_deaf=True, timeout=20)
+                try:
+                    await play_test_tone(voice)
+                finally:
+                    await voice.disconnect(force=True)
+            await self.reply(interaction, "Voice test sent a two-second tone. If you heard it, Discord voice works; music-source availability is a separate issue.")
+        except ValueError as exc:
+            await self.reply(interaction, str(exc))
+        except Exception as exc:
+            log.warning("Discord voice test failed: %s", type(exc).__name__)
+            await self.reply(interaction, "The voice test failed. Check the bot's voice permissions and try again.")
 
     @music.command(name="sources", description="Show music source availability and supported links")
     async def sources(self, interaction: discord.Interaction):
