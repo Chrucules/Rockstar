@@ -250,10 +250,14 @@ class Music(commands.Cog):
 
     async def reply(self, interaction, text=None, *, embed=None, view=None, ephemeral=True):
         card = embed or music_embed("Music", text)
+        kwargs = dict(embed=card, ephemeral=ephemeral, allowed_mentions=discord.AllowedMentions.none())
+        # Discord webhooks require a real View when the view keyword is present.
+        if view is not None:
+            kwargs["view"] = view
         if interaction.response.is_done():
-            await interaction.followup.send(embed=card, view=view, ephemeral=ephemeral, allowed_mentions=discord.AllowedMentions.none())
+            await interaction.followup.send(**kwargs)
         else:
-            await interaction.response.send_message(embed=card, view=view, ephemeral=ephemeral, allowed_mentions=discord.AllowedMentions.none())
+            await interaction.response.send_message(**kwargs)
 
     def cancel_idle(self, guild_id):
         task = self.idle_tasks.pop(guild_id, None)
@@ -345,9 +349,13 @@ class Music(commands.Cog):
             async with self.lock(interaction.guild_id):
                 channel = self.voice_channel(interaction)
                 result = await self.node.get_tracks(query)
+                if result.load_type == lavalink.LoadType.ERROR:
+                    log.warning("Music source could not load a track")
+                    await self.reply(interaction, "The music provider couldn't load that track. Try a different song, a direct SoundCloud link, or a Bandcamp track link.")
+                    return
                 tracks = [track for track in result.tracks if track.source_name in {"soundcloud", "bandcamp"}]
                 if not tracks:
-                    await self.reply(interaction, "No playable tracks found. Try a different search or link.")
+                    await self.reply(interaction, "No playable tracks found. Try a different search or a direct SoundCloud/Bandcamp track link.")
                     return
                 if result.load_type != lavalink.LoadType.PLAYLIST:
                     tracks = tracks[:1]

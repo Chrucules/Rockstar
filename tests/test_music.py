@@ -2,6 +2,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 import discord
+import lavalink
 from cogs.music import Music, MusicControls, duration, source_query, music_embed, queue_embed
 
 
@@ -83,3 +84,30 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
         await cog.group_play.callback(cog, interaction, "Good Looking")
         self.assertEqual(cog.play_song.await_count, 2)
         cog.play_song.assert_awaited_with(interaction, "Good Looking")
+
+    async def test_plain_response_omits_invalid_none_view(self):
+        cog = Music(None)
+        for deferred in (False, True):
+            response = SimpleNamespace(is_done=Mock(return_value=deferred), send_message=AsyncMock())
+            i = SimpleNamespace(response=response, followup=SimpleNamespace(send=AsyncMock()))
+            await cog.reply(i, "test")
+            call = i.followup.send if deferred else response.send_message
+            call.assert_awaited_once()
+            self.assertNotIn("view", call.await_args.kwargs)
+            view = MusicControls(cog, 1, object())
+            self.addCleanup(view.stop)
+            await cog.reply(i, "test with buttons", view=view)
+            self.assertIs(call.await_args.kwargs["view"], view)
+
+    async def test_provider_error_sends_valid_followup_and_does_not_connect(self):
+        cog = Music(None)
+        cog.available = Mock(return_value=True)
+        cog.voice_channel = Mock()
+        cog.node = SimpleNamespace(get_tracks=AsyncMock(return_value=SimpleNamespace(
+            load_type=lavalink.LoadType.ERROR, tracks=[])))
+        response = SimpleNamespace(defer=AsyncMock(), is_done=Mock(return_value=True))
+        i = SimpleNamespace(guild_id=1, response=response, followup=SimpleNamespace(send=AsyncMock()))
+        await cog.play_song(i, "song")
+        call = i.followup.send.await_args.kwargs
+        self.assertIn("music provider", call["embed"].description)
+        self.assertNotIn("view", call)
