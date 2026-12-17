@@ -103,7 +103,7 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
         cog = Music(None)
         cog.available = Mock(return_value=True)
         cog.voice_channel = Mock()
-        cog.node = SimpleNamespace(get_tracks=AsyncMock(return_value=SimpleNamespace(
+        cog.node = SimpleNamespace(available=True, get_tracks=AsyncMock(return_value=SimpleNamespace(
             load_type=lavalink.LoadType.ERROR, tracks=[])))
         response = SimpleNamespace(defer=AsyncMock(), is_done=Mock(return_value=True))
         i = SimpleNamespace(guild_id=1, response=response, followup=SimpleNamespace(send=AsyncMock()))

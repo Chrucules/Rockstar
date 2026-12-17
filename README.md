@@ -13,7 +13,7 @@ real money, purchasable currency, or redeemable for anything of monetary value.
 | Assets | Businesses, simulated stocks, shop, inventory, collectibles, gifting, trades and cosmetics |
 | Entertainment | 8-ball, would-you-rather, truth-or-dare, ship, number guessing, tic-tac-toe, connect four, hangman, Wordle-style guessing, trivia, quizzes, memes and fun-game stats |
 | Giveaways | Free entry, enter/leave buttons, live counts, automatic winner announcements, staff end/cancel/reroll, persistent across restarts |
-| Music | Song search via /play or /music play, SoundCloud and Bandcamp links, queue, pause/resume, skip, loop, shuffle, volume, buttons and idle disconnect |
+| Music | Public Audius search and direct track links through native Discord voice; optional SoundCloud and Bandcamp links via Lavalink; queue, pause/resume, skip, loop, shuffle, volume, buttons and idle disconnect |
 | Existing server tools | Moderation, autorole, welcome/leave, utilities, owner controls, safety backup/restore, eval, help |
 | Owner economy controls | Balance adjustments, account inspection, freeze, maintenance, game cancellation and read-only reconciliation |
 
@@ -69,7 +69,14 @@ Python 3.12 and PostgreSQL are used by the integration tests.
    Optional music: configure ROCKSTAR_MUSIC_NODE_URL and
    ROCKSTAR_MUSIC_NODE_PASSWORD (or LAVALINK_PASSWORD) for a Lavalink 4.3+
    node. Enable SoundCloud and Bandcamp; disable arbitrary HTTP and local sources.
-   Music queues are in-memory and reset on restart.
+   Music queues are in-memory and reset on restart. Native Audius playback
+   requires Discord.py voice extras, FFmpeg and libopus (see railpack.json).
+   Audius uses the official public API, excludes restricted tracks and
+   streams through a bounded memory pipe. No arbitrary user HTTP URLs or
+   Lavalink HTTP sources are enabled. Switching between native Audius
+   and Lavalink providers requires finishing or stopping the existing queue.
+   SoundCloud may reject track loading or playback; Audius is the primary
+   song-search provider, not a guaranteed catalog of mainstream music.
 3. Start the bot: `python bot.py`.
 
 For unit tests and disposable database integration tests, set

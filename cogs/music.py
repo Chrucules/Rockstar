@@ -2,6 +2,7 @@
 import asyncio
 import logging
 import os
+import shutil
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -12,6 +13,7 @@ import lavalink
 
 import config
 from utils.embeds import branded_embed
+from utils.audius_music import NativePlayer, search_tracks, probe_audio, matches_query
 
 log = logging.getLogger(__name__)
 QUEUE_LIMIT = 100
@@ -29,17 +31,17 @@ def source_query(query):
         raise ValueError("Enter a song name or supported link (up to 500 characters).")
     if any(ord(c) < 32 for c in query):
         raise ValueError("Enter a valid song name or link.")
-    if "://" in query or query.lower().startswith(("http:", "https:", "file:", "scsearch:", "ytsearch:")):
+    if "://" in query or query.lower().startswith(("http:", "https:", "file:", "scsearch:", "ytsearch:", "audsearch:")):
         try:
             url = urlsplit(query)
             host = (url.hostname or "").lower()
-            allowed = (host in {"soundcloud.com", "www.soundcloud.com", "m.soundcloud.com"}
+            allowed = (host in {"soundcloud.com", "www.soundcloud.com", "m.soundcloud.com", "audius.co", "www.audius.co"}
                        or host == "bandcamp.com" or host.endswith(".bandcamp.com"))
             if (url.scheme != "https" or not allowed or url.username or url.password
                     or url.port not in (None, 443) or not url.path.strip("/")):
                 raise ValueError()
         except ValueError:
-            raise ValueError("Use a SoundCloud or Bandcamp HTTPS link, or search by song name.") from None
+            raise ValueError("Use an Audius, SoundCloud or Bandcamp HTTPS link, or search by song name.") from None
         return query
     return "scsearch:" + query
 
@@ -72,6 +74,7 @@ def now_embed(player):
     state = "Paused" if player.paused else "Now playing"
     card = music_embed(state, track_label(track))
     card.add_field(name="Duration", value="Live" if track.is_stream else f"{duration(player.position)} / {duration(track.duration)}")
+    card.add_field(name="Source", value=str(getattr(track, "source_name", "unknown")).title())
     card.add_field(name="Queue", value=str(len(player.queue)))
     card.add_field(name="Volume", value=f"{player.volume}%")
     return card
@@ -89,6 +92,14 @@ class QueuedPlayer(lavalink.DefaultPlayer):
         except Exception:
             self._next = None
             raise
+
+    async def handle_event(self, event):
+        if isinstance(event, (lavalink.TrackExceptionEvent, lavalink.TrackStuckEvent)):
+            self.set_loop(0)
+            self.store("failed_track", event.track)
+        elif isinstance(event, lavalink.TrackEndEvent) and getattr(event.reason, "name", "") == "LOAD_FAILED":
+            self.set_loop(0)
+        await super().handle_event(event)
 
 
 class AudioVoice(discord.VoiceProtocol):
@@ -191,12 +202,31 @@ class Music(commands.Cog):
         self.node = None
         self.locks = {}
         self.idle_tasks = {}
+        self.native_players = {}
+        self.native_ready = False
+        self.native_checked = False
+        self.probe_task = None
+        self.audius_verified = False
 
     def lock(self, guild_id):
         return self.locks.setdefault(guild_id, asyncio.Lock())
 
     @commands.Cog.listener()
     async def on_ready(self):
+        if not self.native_checked:
+            self.native_checked = True
+            try:
+                import nacl
+                import davey
+                if not shutil.which("ffmpeg"):
+                    raise RuntimeError("FFmpeg missing")
+                if not discord.opus.is_loaded():
+                    discord.opus.load_opus("libopus.so.0")
+                self.native_ready = True
+                print("Rockstar Music: native encrypted voice and FFmpeg ready", flush=True)
+                self.probe_task = asyncio.create_task(self.verify_audius())
+            except Exception as exc:
+                print(f"Rockstar Music: native voice unavailable ({type(exc).__name__})", flush=True)
         if self.audio is not None:
             return
         uri = os.getenv("ROCKSTAR_MUSIC_NODE_URL")
@@ -218,9 +248,21 @@ class Music(commands.Cog):
                 await self.audio.close()
             self.audio = self.node = None
 
+    async def verify_audius(self):
+        try:
+            self.audius_verified = await asyncio.wait_for(probe_audio(), 45)
+            print("Rockstar Music: Audius public audio retrieved and decoded successfully", flush=True)
+        except Exception as exc:
+            print(f"Rockstar Music: Audius source probe failed ({type(exc).__name__})", flush=True)
+
     async def cog_unload(self):
-        for task in self.idle_tasks.values():
+        if self.probe_task:
+            self.probe_task.cancel()
+        for task in list(self.idle_tasks.values()):
             task.cancel()
+        for player in list(self.native_players.values()):
+            await player.close()
+        self.native_players.clear()
         if self.audio:
             await self.audio.close()
 
@@ -233,10 +275,20 @@ class Music(commands.Cog):
         log.warning("Rockstar Music: audio node disconnected; waiting for reconnect")
 
     def player(self, guild_id):
-        return self.audio.player_manager.get(guild_id) if self.audio else None
+        return self.native_players.get(guild_id) or (self.audio.player_manager.get(guild_id) if self.audio else None)
+
+    def node_available(self):
+        return self.node is not None and self.node.available
 
     def available(self):
-        return self.node is not None and self.node.available
+        return self.native_ready or self.node_available()
+
+    async def disconnect_player(self, guild):
+        native = self.native_players.pop(guild.id, None)
+        if native:
+            await native.close()
+        if guild.voice_client:
+            await guild.voice_client.disconnect(force=True)
 
     def voice_channel(self, interaction):
         voice = getattr(interaction.user, "voice", None)
@@ -268,6 +320,13 @@ class Music(commands.Cog):
     async def started(self, event):
         player = event.player
         self.cancel_idle(player.guild_id)
+        # A source can immediately emit TrackException after TrackStart.
+        await asyncio.sleep(1.5)
+        if player.current is event.track and player.fetch("failed_track") is not event.track:
+            await self.announce_started(player)
+
+    async def announce_started(self, player):
+        self.cancel_idle(player.guild_id)
         channel_id = player.fetch("text_channel")
         channel = self.bot.get_channel(channel_id) if channel_id else None
         if channel is not None:
@@ -279,18 +338,31 @@ class Music(commands.Cog):
 
     @lavalink.listener(lavalink.TrackExceptionEvent)
     async def track_error(self, event):
+        event.player.store("failed_track", event.track)
         channel_id = event.player.fetch("text_channel")
         channel = self.bot.get_channel(channel_id) if channel_id else None
         if channel:
             try:
-                await channel.send(embed=music_embed("Playback error", "This track could not be played. Try another song or link."),
+                await channel.send(embed=music_embed("Source playback failed", "The provider did not supply playable audio. Try an Audius track or a different supported link."),
+                                   allowed_mentions=discord.AllowedMentions.none())
+            except discord.HTTPException:
+                pass
+
+    async def native_error(self, player, track):
+        channel_id = player.fetch("text_channel")
+        channel = self.bot.get_channel(channel_id) if channel_id else None
+        if channel:
+            try:
+                await channel.send(embed=music_embed("Source playback failed", f"{track_label(track)} could not be streamed. The queue will advance."),
                                    allowed_mentions=discord.AllowedMentions.none())
             except discord.HTTPException:
                 pass
 
     @lavalink.listener(lavalink.QueueEndEvent)
     async def queue_ended(self, event):
-        player = event.player
+        self.schedule_idle(event.player)
+
+    def schedule_idle(self, player):
         self.cancel_idle(player.guild_id)
         async def disconnect_idle():
             try:
@@ -298,7 +370,7 @@ class Music(commands.Cog):
                 async with self.lock(player.guild_id):
                     guild = self.bot.get_guild(player.guild_id)
                     if guild and guild.voice_client and self.player(player.guild_id) is player and not player.current and not player.queue:
-                        await guild.voice_client.disconnect(force=True)
+                        await self.disconnect_player(guild)
             except asyncio.CancelledError:
                 pass
             except Exception:
@@ -310,31 +382,47 @@ class Music(commands.Cog):
 
     @commands.Cog.listener()
     async def on_voice_state_update(self, member, before, after):
-        if member.bot or before.channel is None or before.channel == after.channel:
-            return
         guild = member.guild
+        if member.bot:
+            if member.id == self.bot.user.id and after.channel is None:
+                async with self.lock(guild.id):
+                    native = self.native_players.get(guild.id)
+                    if native and not native.voice.is_connected():
+                        self.native_players.pop(guild.id, None)
+                        await native.close()
+            return
+        if before.channel is None or before.channel == after.channel:
+            return
         async with self.lock(guild.id):
             voice = guild.voice_client
-            if isinstance(voice, AudioVoice) and voice.channel == before.channel:
+            if voice and (isinstance(voice, AudioVoice) or guild.id in self.native_players) and voice.channel == before.channel:
                 if not any(not m.bot for m in before.channel.members):
                     self.cancel_idle(guild.id)
                     try:
-                        await voice.disconnect(force=True)
+                        await self.disconnect_player(guild)
                     except Exception:
                         log.warning("Music empty-channel disconnect failed")
 
-    @app_commands.command(name="play", description="Play or queue a song from SoundCloud or Bandcamp")
+    @app_commands.command(name="play", description="Play or queue a public song or music link")
     @app_commands.guild_only()
-    @app_commands.describe(query="Song name and artist, or supported music link")
-    async def play(self, interaction: discord.Interaction, query: str):
-        await self.play_song(interaction, query)
+    @app_commands.describe(query="Song name and artist, or supported music link", source="Choose a search provider")
+    @app_commands.choices(source=[app_commands.Choice(name="Automatic", value="auto"), app_commands.Choice(name="Audius", value="audius"), app_commands.Choice(name="SoundCloud", value="soundcloud")])
+    async def play(self, interaction: discord.Interaction, query: str, source: str = "auto"):
+        if source == "auto":
+            await self.play_song(interaction, query)
+        else:
+            await self.play_song(interaction, query, source)
 
-    @music.command(name="play", description="Play or queue a song from SoundCloud or Bandcamp")
-    @app_commands.describe(query="Song name and artist, or supported music link")
-    async def group_play(self, interaction: discord.Interaction, query: str):
-        await self.play_song(interaction, query)
+    @music.command(name="play", description="Play or queue a public song or music link")
+    @app_commands.describe(query="Song name and artist, or supported music link", source="Choose a search provider")
+    @app_commands.choices(source=[app_commands.Choice(name="Automatic", value="auto"), app_commands.Choice(name="Audius", value="audius"), app_commands.Choice(name="SoundCloud", value="soundcloud")])
+    async def group_play(self, interaction: discord.Interaction, query: str, source: str = "auto"):
+        if source == "auto":
+            await self.play_song(interaction, query)
+        else:
+            await self.play_song(interaction, query, source)
 
-    async def play_song(self, interaction, query):
+    async def play_song(self, interaction, query, source="auto"):
         if not self.available():
             await self.reply(interaction, NO_MUSIC)
             return
@@ -347,38 +435,82 @@ class Music(commands.Cog):
         await interaction.response.defer(thinking=True)
         try:
             async with self.lock(interaction.guild_id):
-                channel = self.voice_channel(interaction)
-                result = await self.node.get_tracks(query)
-                if result.load_type == lavalink.LoadType.ERROR:
-                    log.warning("Music source could not load a track")
-                    await self.reply(interaction, "The music provider couldn't load that track. Try a different song, a direct SoundCloud link, or a Bandcamp track link.")
-                    return
-                tracks = [track for track in result.tracks if track.source_name in {"soundcloud", "bandcamp"}]
-                if not tracks:
-                    await self.reply(interaction, "No playable tracks found. Try a different search or a direct SoundCloud/Bandcamp track link.")
-                    return
-                if result.load_type != lavalink.LoadType.PLAYLIST:
-                    tracks = tracks[:1]
-                # Recheck voice membership after the remote search.
-                channel = self.voice_channel(interaction)
+                self.voice_channel(interaction)
                 player = self.player(interaction.guild_id)
-                available = QUEUE_LIMIT - len(player.queue) if player else QUEUE_LIMIT
-                if available <= 0:
-                    await self.reply(interaction, "The queue is full (100 waiting tracks).")
-                    return
-                tracks = tracks[:available]
+                text_search = query.startswith("scsearch:")
+                raw_query = query[len("scsearch:"):] if text_search else query
+                audius_link = not text_search and urlsplit(query).hostname in {"audius.co", "www.audius.co"}
+                tracks = []
+                backend = "lavalink"
+                # Explicit links never change providers. Searches prefer official Audius streams.
+                if audius_link or (text_search and source != "soundcloud" and self.native_ready and
+                                    (source == "audius" or player is None or isinstance(player, NativePlayer) or not player.current)):
+                    if not self.native_ready:
+                        raise ValueError("Audius voice playback is unavailable right now.")
+                    try:
+                        tracks = await search_tracks(raw_query)
+                    except ValueError:
+                        raise
+                    except Exception as exc:
+                        log.warning("Audius search failed: %s", type(exc).__name__)
+                        if audius_link or source == "audius":
+                            raise ValueError("Audius could not retrieve that track. Try again or choose another provider.") from None
+                    if tracks:
+                        tracks = tracks[:1]
+                        backend = "audius"
+                    elif audius_link or source == "audius":
+                        raise ValueError("No matching public Audius track found. Paid, private, and restricted tracks aren't played.")
+                elif text_search and source == "audius":
+                    raise ValueError("Audius voice playback is unavailable right now.")
+                if not tracks:
+                    if not self.node_available():
+                        raise ValueError("No matching Audius track found and the other audio node is unavailable.")
+                    if isinstance(player, NativePlayer) and (player.current or player.queue):
+                        raise ValueError("No matching Audius track found. Finish or stop this Audius queue to switch providers.")
+                    result = await self.node.get_tracks(query)
+                    if result.load_type == lavalink.LoadType.ERROR:
+                        log.warning("Music source could not load a track")
+                        await self.reply(interaction, "The music provider couldn't load that track. Try an Audius track or a different Bandcamp link.")
+                        return
+                    tracks = [track for track in result.tracks if track.source_name in {"soundcloud", "bandcamp"}]
+                    if text_search:
+                        tracks = [track for track in tracks if matches_query(track, raw_query)]
+                    if not tracks:
+                        raise ValueError("No matching playable track was found. Try a direct Audius or Bandcamp track link.")
+                    if result.load_type != lavalink.LoadType.PLAYLIST:
+                        tracks = tracks[:1]
+                channel = self.voice_channel(interaction)
+                if player and (isinstance(player, NativePlayer) != (backend == "audius")):
+                    if player.current or player.queue or player.starting:
+                        raise ValueError("Finish your current queue or use /music stop before switching playback providers.")
+                    self.cancel_idle(interaction.guild_id)
+                    await self.disconnect_player(interaction.guild)
+                    player = None
+                capacity = QUEUE_LIMIT - len(player.queue) if player else QUEUE_LIMIT
+                if capacity <= 0:
+                    raise ValueError("The queue is full (100 waiting tracks).")
+                tracks = tracks[:capacity]
                 if not interaction.guild.voice_client:
                     perms = channel.permissions_for(interaction.guild.me)
                     if not perms.connect or not perms.speak:
                         raise ValueError("Rockstar needs Connect and Speak permissions in your voice channel.")
-                    await channel.connect(cls=AudioVoice, self_deaf=True, timeout=15)
-                player = self.player(interaction.guild_id)
+                    if backend == "audius":
+                        voice = await channel.connect(self_deaf=True, timeout=20)
+                        player = NativePlayer(interaction.guild_id, voice, self)
+                        self.native_players[interaction.guild_id] = player
+                    else:
+                        await channel.connect(cls=AudioVoice, self_deaf=True, timeout=15)
+                        player = self.player(interaction.guild_id)
+                if player is None:
+                    raise ValueError("The previous voice session is closing. Try again in a moment.")
                 self.cancel_idle(interaction.guild_id)
                 player.store("text_channel", interaction.channel_id)
                 for track in tracks:
                     player.add(track, requester=interaction.user.id)
                 if not player.is_playing and not player.starting:
                     await player.play(pause=False)
+                    if isinstance(player, NativePlayer) and not player.current:
+                        raise ValueError("Audius did not provide a playable audio stream. Try another track.")
                 await self.reply(interaction, embed=music_embed("Added to queue", track_label(tracks[0]) if len(tracks) == 1 else f"Added {len(tracks)} tracks."), ephemeral=False)
         except ValueError as exc:
             await self.reply(interaction, str(exc))
@@ -424,7 +556,10 @@ class Music(commands.Cog):
                     self.cancel_idle(interaction.guild_id)
                     player.queue.clear()
                     player.set_loop(0)
-                    await interaction.guild.voice_client.disconnect(force=True)
+                    if isinstance(player, NativePlayer):
+                        await self.disconnect_player(interaction.guild)
+                    else:
+                        await interaction.guild.voice_client.disconnect(force=True)
                     message = "Stopped playback, cleared the queue and left voice."
                 elif action == "volume":
                     await player.set_volume(value)
@@ -446,6 +581,15 @@ class Music(commands.Cog):
         except Exception as exc:
             log.warning("Music control failed: %s", type(exc).__name__)
             await self.reply(interaction, "Couldn't complete that music action. Try again.")
+
+    @music.command(name="sources", description="Show music source availability and supported links")
+    async def sources(self, interaction: discord.Interaction):
+        audius = "Audio verified" if self.audius_verified else ("Ready; audio not verified" if self.native_ready else "Unavailable")
+        node = "Connected" if self.node_available() else "Unavailable"
+        await self.reply(interaction, embed=music_embed("Music sources",
+            f"**Audius** — {audius}\nSearch by title/artist or use a direct public track link.\n\n"
+            f"**SoundCloud / Bandcamp** — {node}\nLinks and SoundCloud search may fail if the provider rejects playback. "
+            "Spotify and Apple Music links are not direct audio sources."))
 
     @music.command(name="pause", description="Pause the current song")
     async def pause(self, interaction: discord.Interaction):
