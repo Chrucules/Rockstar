@@ -12,12 +12,13 @@ real money, purchasable currency, or redeemable for anything of monetary value.
 | Casino | Hit/stand blackjack, coinflip, dice, slots, rock-paper-scissors, RPS and coinflip duels, mines, poker, jackpot, game history, statistics and player limits |
 | Assets | Businesses, simulated stocks, shop, inventory, collectibles, gifting, trades and cosmetics |
 | Entertainment | 8-ball, would-you-rather, truth-or-dare, ship, number guessing, tic-tac-toe, connect four, hangman, Wordle-style guessing, trivia, quizzes, memes and fun-game stats |
+| Giveaways | Free entry, enter/leave buttons, live counts, automatic winner announcements, staff end/cancel/reroll, persistent across restarts |
 | Existing server tools | Moderation, autorole, welcome/leave, utilities, owner controls, safety backup/restore, eval, help |
 | Owner economy controls | Balance adjustments, account inspection, freeze, maintenance, game cancellation and read-only reconciliation |
 
 The interactive `/help` catalog is generated from loaded slash commands.
-The current release candidate registers 89 top-level commands/groups across
-25 cogs; command groups contain additional subcommands. No music/Lavalink,
+The current release candidate registers 90 top-level commands/groups across
+26 cogs; command groups contain additional subcommands. No music/Lavalink,
 roulette, crash, baccarat, XP leveling, or ticket system is included.
 
 ## Architecture
@@ -82,3 +83,4 @@ pass alone is not a full integration pass.
 See [DEPLOYMENT.md](DEPLOYMENT.md) for staging, verification and production
 cutover. The development branch is `rockstar-v2`; keep the live Railway
 service on its existing branch until the owner approves the rollout.
+

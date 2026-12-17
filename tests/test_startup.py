@@ -29,13 +29,14 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                     bot.tree.add_command(cmd)
         names={c.name for c in bot.tree.get_commands()}
         self.assertLessEqual(len(names),100)
-        self.assertTrue({"help","balance","economyadmin","blackjack","autorole","cosmetic","trade","wordle"}<=names)
+        self.assertTrue({"help","balance","economyadmin","blackjack","autorole","cosmetic","trade","wordle","giveaway"}<=names)
         self.assertTrue({"play","skip","queue","pause","resume","stop","volume"}.isdisjoint(names))
         fake=SimpleNamespace(cogs=cogs,get_cog=cogs.get)
         public=catalog(fake,False)
         owner=catalog(fake,True)
         self.assertNotIn("Owner",public)
         self.assertIn("Owner",owner)
+        self.assertIn("Giveaways",public)
         self.assertTrue(any(name=="economyadmin freeze" for name,_ in owner["Owner"][1]))
         view=HelpView(1,owner)
         self.addCleanup(view.stop)
@@ -122,3 +123,4 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaisesRegex(RuntimeError,"command sync aborted"):
                     await bot.setup_hook()
             bot.tree.sync.assert_not_awaited()
+

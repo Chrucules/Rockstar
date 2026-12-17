@@ -10,6 +10,7 @@ CATEGORIES = (
     ("Casino", ("Casino","Blackjack","Mines","Poker","Jackpot","RPSDuel","CoinflipDuel","CasinoControls"),"🎲"),
     ("Assets", ("Businesses","Stocks","Shop","Cosmetics"),"💎"),
     ("Entertainment", ("Entertainment","FunGames"),"🎮"),
+    ("Giveaways", ("Giveaways",),"🎉"),
     ("Owner", ("Owner","Eval","EconomyAdmin"),"👑"),
 )
 PAGE_SIZE=9
@@ -126,3 +127,4 @@ class Help(commands.Cog):
 
 async def setup(bot):
     await bot.add_cog(Help(bot))
+
