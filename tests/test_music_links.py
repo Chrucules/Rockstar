@@ -55,11 +55,11 @@ class MusicLinkTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(query=query, source=source), self.assertRaises(ValueError):
                 resolve_listen_request(query, source)
 
-    async def test_default_play_returns_official_buttons_without_audio_node(self):
+    async def test_listenlinks_returns_official_buttons_without_audio_node(self):
         cog = Music(None)
         cog.reply = AsyncMock()
         cog.available = Mock(return_value=False)
-        await cog.play_song(object(), "Rockstar by DaBaby")
+        await cog.listenlinks.callback(cog, object(), "Rockstar by DaBaby")
         cog.available.assert_not_called()
         kwargs = cog.reply.await_args.kwargs
         self.assertIn("do not send Spotify or YouTube audio through Rockstar", kwargs["embed"].description)

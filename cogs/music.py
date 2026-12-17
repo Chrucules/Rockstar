@@ -15,6 +15,7 @@ import config
 from utils.embeds import branded_embed
 from utils.audius_music import NativePlayer, search_tracks, probe_audio, matches_query
 from utils.music_links import resolve_listen_request
+from utils.recording_match import MusicBrainz, choose_matches, requested_recording, parse_playlist, MAX_CSV_BYTES
 
 log = logging.getLogger(__name__)
 QUEUE_LIMIT = 100
@@ -259,6 +260,7 @@ class Music(commands.Cog):
         self.native_checked = False
         self.probe_task = None
         self.audius_verified = False
+        self.recordings = MusicBrainz()
 
     def lock(self, guild_id):
         return self.locks.setdefault(guild_id, asyncio.Lock())
@@ -455,19 +457,19 @@ class Music(commands.Cog):
                     except Exception:
                         log.warning("Music empty-channel disconnect failed")
 
-    @app_commands.command(name="play", description="Find a song, open Spotify/YouTube, or queue supported voice audio")
+    @app_commands.command(name="play", description="Find and play a matching song in your voice channel")
     @app_commands.guild_only()
     @app_commands.describe(query="Song name and artist, or supported music link", source="Choose a search provider")
-    @app_commands.choices(source=[app_commands.Choice(name="Spotify + YouTube", value="auto"), app_commands.Choice(name="Spotify", value="spotify"), app_commands.Choice(name="YouTube", value="youtube"), app_commands.Choice(name="Audius voice playback", value="audius"), app_commands.Choice(name="SoundCloud voice playback", value="soundcloud")])
+    @app_commands.choices(source=[app_commands.Choice(name="Automatic voice playback", value="auto"), app_commands.Choice(name="Spotify link matching", value="spotify"), app_commands.Choice(name="YouTube link matching", value="youtube"), app_commands.Choice(name="Audius voice playback", value="audius"), app_commands.Choice(name="SoundCloud voice playback", value="soundcloud")])
     async def play(self, interaction: discord.Interaction, query: str, source: str = "auto"):
         if source == "auto":
             await self.play_song(interaction, query)
         else:
             await self.play_song(interaction, query, source)
 
-    @music.command(name="play", description="Find a song, open Spotify/YouTube, or queue supported voice audio")
+    @music.command(name="play", description="Find and play a matching song in your voice channel")
     @app_commands.describe(query="Song name and artist, or supported music link", source="Choose a search provider")
-    @app_commands.choices(source=[app_commands.Choice(name="Spotify + YouTube", value="auto"), app_commands.Choice(name="Spotify", value="spotify"), app_commands.Choice(name="YouTube", value="youtube"), app_commands.Choice(name="Audius voice playback", value="audius"), app_commands.Choice(name="SoundCloud voice playback", value="soundcloud")])
+    @app_commands.choices(source=[app_commands.Choice(name="Automatic voice playback", value="auto"), app_commands.Choice(name="Spotify link matching", value="spotify"), app_commands.Choice(name="YouTube link matching", value="youtube"), app_commands.Choice(name="Audius voice playback", value="audius"), app_commands.Choice(name="SoundCloud voice playback", value="soundcloud")])
     async def group_play(self, interaction: discord.Interaction, query: str, source: str = "auto"):
         if source == "auto":
             await self.play_song(interaction, query)
@@ -485,26 +487,50 @@ class Music(commands.Cog):
         await self.reply(interaction, embed=music_embed(title, "\n\n".join(details)),
                          view=ListeningLinks(request), ephemeral=False)
 
+    @music.command(name="listenlinks", description="Open official Spotify or YouTube listening links")
+    async def listenlinks(self, interaction: discord.Interaction, query: str):
+        try:
+            request = resolve_listen_request(query)
+            if request is None:
+                raise ValueError("Enter a song name or Spotify/YouTube link.")
+            await self.listening_panel(interaction, request)
+        except ValueError as exc:
+            await self.reply(interaction, str(exc))
+
     async def play_song(self, interaction, query, source="auto"):
         try:
             request = resolve_listen_request(query, source)
+            # Search text is always bot voice playback; official link panels have
+            # their own command. Link metadata comes from MusicBrainz, not Spotify.
+            if request and request.kind == "search":
+                request = None
+            if request and request.kind not in {"track", "video"}:
+                raise ValueError("Direct Spotify/YouTube playlist and album imports are unavailable. Use /music importplaylist with your song list CSV.")
         except ValueError as exc:
             await self.reply(interaction, str(exc))
-            return
-        if request:
-            await self.listening_panel(interaction, request)
             return
         if not self.available():
             await self.reply(interaction, NO_MUSIC)
             return
         try:
-            query = source_query(query)
+            if not request:
+                query = source_query(query)
             self.voice_channel(interaction)
         except ValueError as exc:
             await self.reply(interaction, str(exc))
             return
         await interaction.response.defer(thinking=True)
         try:
+            recording = None
+            if request:
+                try:
+                    recording = await self.recordings.identify(request.spotify or request.youtube)
+                except Exception as exc:
+                    log.warning("Recording metadata lookup failed: %s", type(exc).__name__)
+                    raise ValueError("Could not identify this link. Try /play title by artist.") from None
+                if recording is None:
+                    raise ValueError("No independent recording metadata found for that link. Try /play title by artist.")
+                query = source_query(recording.query)
             async with self.lock(interaction.guild_id):
                 self.voice_channel(interaction)
                 player = self.player(interaction.guild_id)
@@ -519,7 +545,7 @@ class Music(commands.Cog):
                     if not self.native_ready:
                         raise ValueError("Audius voice playback is unavailable right now.")
                     try:
-                        tracks = await search_tracks(raw_query)
+                        tracks = await search_tracks(raw_query, recording)
                     except ValueError:
                         raise
                     except Exception as exc:
@@ -545,49 +571,99 @@ class Music(commands.Cog):
                         return
                     tracks = [track for track in result.tracks if track.source_name in {"soundcloud", "bandcamp"}]
                     if text_search:
-                        tracks = [track for track in tracks if matches_query(track, raw_query)]
+                        tracks = choose_matches([track for track in tracks if matches_query(track, raw_query)], recording)
                     if not tracks:
                         raise ValueError("No matching playable track was found. Try a direct Audius or Bandcamp track link.")
                     if result.load_type != lavalink.LoadType.PLAYLIST:
                         tracks = tracks[:1]
-                channel = self.voice_channel(interaction)
-                if player and (isinstance(player, NativePlayer) != (backend == "audius")):
-                    if player.current or player.queue or player.starting:
-                        raise ValueError("Finish your current queue or use /music stop before switching playback providers.")
-                    self.cancel_idle(interaction.guild_id)
-                    await self.disconnect_player(interaction.guild)
-                    player = None
-                capacity = QUEUE_LIMIT - len(player.queue) if player else QUEUE_LIMIT
-                if capacity <= 0:
-                    raise ValueError("The queue is full (100 waiting tracks).")
-                tracks = tracks[:capacity]
-                if not interaction.guild.voice_client:
-                    perms = channel.permissions_for(interaction.guild.me)
-                    if not perms.connect or not perms.speak:
-                        raise ValueError("Rockstar needs Connect and Speak permissions in your voice channel.")
-                    if backend == "audius":
-                        voice = await channel.connect(self_deaf=True, timeout=20)
-                        player = NativePlayer(interaction.guild_id, voice, self)
-                        self.native_players[interaction.guild_id] = player
-                    else:
-                        await channel.connect(cls=AudioVoice, self_deaf=True, timeout=15)
-                        player = self.player(interaction.guild_id)
-                if player is None:
-                    raise ValueError("The previous voice session is closing. Try again in a moment.")
-                self.cancel_idle(interaction.guild_id)
-                player.store("text_channel", interaction.channel_id)
-                for track in tracks:
-                    player.add(track, requester=interaction.user.id)
-                if not player.is_playing and not player.starting:
-                    await player.play(pause=False)
-                    if isinstance(player, NativePlayer) and not player.current:
-                        raise ValueError("Audius did not provide a playable audio stream. Try another track.")
+                tracks = await self.enqueue(interaction, tracks, backend)
                 await self.reply(interaction, embed=music_embed("Added to queue", track_label(tracks[0]) if len(tracks) == 1 else f"Added {len(tracks)} tracks."), ephemeral=False)
         except ValueError as exc:
             await self.reply(interaction, str(exc))
         except Exception as exc:
             log.warning("Music playback request failed: %s", type(exc).__name__)
             await self.reply(interaction, "Couldn't start playback. Check voice permissions and try another track.")
+
+    async def enqueue(self, interaction, tracks, backend):
+        """Queue already-resolved audio; caller holds the guild playback lock."""
+        player = self.player(interaction.guild_id)
+        channel = self.voice_channel(interaction)
+        if player and (isinstance(player, NativePlayer) != (backend == "audius")):
+            if player.current or player.queue or player.starting:
+                raise ValueError("Finish your current queue or use /music stop before switching playback providers.")
+            self.cancel_idle(interaction.guild_id)
+            await self.disconnect_player(interaction.guild)
+            player = None
+        capacity = QUEUE_LIMIT - len(player.queue) if player else QUEUE_LIMIT
+        if capacity <= 0:
+            raise ValueError("The queue is full (100 waiting tracks).")
+        tracks = tracks[:capacity]
+        if not interaction.guild.voice_client:
+            perms = channel.permissions_for(interaction.guild.me)
+            if not perms.connect or not perms.speak:
+                raise ValueError("Rockstar needs Connect and Speak permissions in your voice channel.")
+            if backend == "audius":
+                voice = await channel.connect(self_deaf=True, timeout=20)
+                player = NativePlayer(interaction.guild_id, voice, self)
+                self.native_players[interaction.guild_id] = player
+            else:
+                await channel.connect(cls=AudioVoice, self_deaf=True, timeout=15)
+                player = self.player(interaction.guild_id)
+        if player is None:
+            raise ValueError("The previous voice session is closing. Try again in a moment.")
+        self.cancel_idle(interaction.guild_id)
+        player.store("text_channel", interaction.channel_id)
+        for track in tracks:
+            player.add(track, requester=interaction.user.id)
+        if not player.is_playing and not player.starting:
+            await player.play(pause=False)
+            if isinstance(player, NativePlayer) and not player.current:
+                raise ValueError("Audius did not provide a playable audio stream. Try another track.")
+        return tracks
+
+    @music.command(name="importplaylist", description="Queue matching public recordings from your own playlist CSV")
+    @app_commands.describe(file="UTF-8 CSV: title,artist, optional duration_ms,isrc (25 tracks max)")
+    async def importplaylist(self, interaction: discord.Interaction, file: discord.Attachment):
+        if not file.filename.lower().endswith(".csv") or file.size > MAX_CSV_BYTES:
+            await self.reply(interaction, "Upload a playlist CSV (64 KB maximum).")
+            return
+        if not self.native_ready:
+            await self.reply(interaction, "Public audio playback is unavailable right now.")
+            return
+        try:
+            self.voice_channel(interaction)
+        except ValueError as exc:
+            await self.reply(interaction, str(exc))
+            return
+        await interaction.response.defer(thinking=True)
+        try:
+            recordings = parse_playlist(await file.read())
+            async with self.lock(interaction.guild_id):
+                self.voice_channel(interaction)
+                player = self.player(interaction.guild_id)
+                if player and not isinstance(player, NativePlayer) and (player.current or player.queue or player.starting):
+                    raise ValueError("Finish the current queue or use /music stop before importing a playlist.")
+                tracks = []
+                # Bound request concurrency and total work. No arbitrary audio URLs.
+                for recording in recordings:
+                    try:
+                        candidates = await search_tracks(recording.query, recording)
+                    except Exception:
+                        candidates = []
+                    if candidates:
+                        tracks.append(candidates[0])
+                    await asyncio.sleep(.2)
+                if not tracks:
+                    raise ValueError("No matching public recordings were found in your playlist.")
+                added = await self.enqueue(interaction, tracks, "audius")
+                await self.reply(interaction, embed=music_embed("Playlist imported",
+                    f"Queued **{len(added)} of {len(recordings)}** requested songs. "
+                    f"{len(recordings) - len(added)} were unavailable or exceeded queue capacity."), ephemeral=False)
+        except ValueError as exc:
+            await self.reply(interaction, str(exc))
+        except Exception as exc:
+            log.warning("Playlist import failed: %s", type(exc).__name__)
+            await self.reply(interaction, "Couldn't import the playlist. Try a smaller CSV.")
 
     async def control(self, interaction, action, value=None, session=None):
         if not config.BOT_ENABLED and interaction.user.id != config.OWNER_ID:
@@ -658,8 +734,8 @@ class Music(commands.Cog):
         audius = "Audio verified" if self.audius_verified else ("Ready; audio not verified" if self.native_ready else "Unavailable")
         node = "Connected" if self.node_available() else "Unavailable"
         await self.reply(interaction, embed=music_embed("Music sources",
-            f"**Spotify / YouTube** — Official search and track/playlist links, Listen Along / Watch Together. No direct bot voice playback.\n\n"
-            f"**Audius** — {audius}\nSelect Audius for native voice playback of eligible public tracks.\n\n"
+            f"**Spotify / YouTube** — Single links can identify recordings via MusicBrainz when indexed. Rockstar plays matching public audio, not Spotify or YouTube streams. /music listenlinks opens official players; /music importplaylist imports a song list CSV.\n\n"
+            f"**Audius** — {audius}\nAutomatic /play searches eligible public tracks first.\n\n"
             f"**SoundCloud / Bandcamp** — {node}\nLinks and SoundCloud search may fail if the provider rejects playback. "
             "Playback availability depends on the original provider."))
 

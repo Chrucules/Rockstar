@@ -16,6 +16,8 @@ from urllib.parse import urljoin, urlsplit
 import aiohttp
 import discord
 
+from utils.recording_match import choose_matches, requested_recording
+
 LOG = logging.getLogger(__name__)
 API = "https://api.audius.co/v1"
 TRACK_ID = re.compile(r"^[A-Za-z0-9]{1,32}$")
@@ -78,6 +80,7 @@ class AudiusTrack:
     requester: int = 0
     source_name: str = "audius"
     is_stream: bool = False
+    isrc: str | None = None
 
 
 def public_track(data):
@@ -103,7 +106,7 @@ def public_track(data):
     uri = "https://audius.co"
     if isinstance(permalink, str) and re.fullmatch(r"/[A-Za-z0-9_.~-]+/[A-Za-z0-9_.~-]+", permalink):
         uri += permalink
-    return AudiusTrack(ident, title[:200], author[:120], int(seconds * 1000), uri)
+    return AudiusTrack(ident, title[:200], author[:120], int(seconds * 1000), uri, isrc=data.get("isrc") if isinstance(data.get("isrc"), str) else None)
 
 
 def words(text):
@@ -111,9 +114,9 @@ def words(text):
 
 
 def matches_query(track, search):
-    parts = re.split(r"\s+by\s+", search, maxsplit=1, flags=re.IGNORECASE)
-    if len(parts) == 2:
-        return bool(words(parts[0]) and words(parts[1])) and words(parts[0]) <= words(track.title) and words(parts[1]) <= words(track.author)
+    recording = requested_recording(search)
+    if recording:
+        return recording.matches(track)
     return bool(words(search)) and words(search) <= (words(track.title) | words(track.author))
 
 
@@ -133,7 +136,7 @@ async def fetch_tracks(path, params):
     return [track for row in data if (track := public_track(row))] if isinstance(data, list) else []
 
 
-async def search_tracks(query):
+async def search_tracks(query, recording=None):
     if query.startswith("https://"):
         parsed = urlsplit(query)
         if parsed.hostname not in {"audius.co", "www.audius.co"} or not re.fullmatch(r"/[A-Za-z0-9_.~-]+/[A-Za-z0-9_.~-]+/?", parsed.path):
@@ -141,7 +144,7 @@ async def search_tracks(query):
         return await fetch_tracks("/tracks", {"permalink": parsed.path.rstrip("/")})
     terms = re.sub(r"\s+by\s+", " ", query, count=1, flags=re.IGNORECASE)
     tracks = await fetch_tracks("/tracks/search", {"query": terms, "limit": "15"})
-    return [track for track in tracks if matches_query(track, query)]
+    return choose_matches([track for track in tracks if matches_query(track, query)], recording)
 
 
 async def open_stream(track, *, probe=False):
