@@ -15,7 +15,7 @@ import config
 from utils.embeds import branded_embed
 from utils.audius_music import NativePlayer, search_tracks, probe_audio, matches_query
 from utils.music_links import resolve_listen_request
-from utils.recording_match import MusicBrainz, choose_matches, requested_recording, parse_playlist, MAX_CSV_BYTES
+from utils.recording_match import MusicBrainz, choose_matches, parse_playlist, MAX_CSV_BYTES
 
 log = logging.getLogger(__name__)
 QUEUE_LIMIT = 100
@@ -564,7 +564,7 @@ class Music(commands.Cog):
                         raise ValueError("No matching Audius track found and the other audio node is unavailable.")
                     if isinstance(player, NativePlayer) and (player.current or player.queue):
                         raise ValueError("No matching Audius track found. Finish or stop this Audius queue to switch providers.")
-                    result = await self.node.get_tracks(query)
+                    result = await self.node.get_tracks("scsearch:" + raw_query.replace(" by ", " ", 1) if text_search else query)
                     if result.load_type == lavalink.LoadType.ERROR:
                         log.warning("Music source could not load a track")
                         await self.reply(interaction, "The music provider couldn't load that track. Try an Audius track or a different Bandcamp link.")
@@ -622,6 +622,7 @@ class Music(commands.Cog):
         return tracks
 
     @music.command(name="importplaylist", description="Queue matching public recordings from your own playlist CSV")
+    @app_commands.checks.cooldown(1, 60.0, key=lambda i: i.guild_id)
     @app_commands.describe(file="UTF-8 CSV: title,artist, optional duration_ms,isrc (25 tracks max)")
     async def importplaylist(self, interaction: discord.Interaction, file: discord.Attachment):
         if not file.filename.lower().endswith(".csv") or file.size > MAX_CSV_BYTES:
@@ -638,23 +639,20 @@ class Music(commands.Cog):
         await interaction.response.defer(thinking=True)
         try:
             recordings = parse_playlist(await file.read())
+            tracks = []
+            # Search before taking the playback lock so pause/skip/stop stay responsive.
+            for recording in recordings:
+                try:
+                    candidates = await search_tracks(recording.query, recording)
+                except Exception:
+                    candidates = []
+                if candidates:
+                    tracks.append(candidates[0])
+                await asyncio.sleep(.2)
+            if not tracks:
+                raise ValueError("No matching public recordings were found in your playlist.")
             async with self.lock(interaction.guild_id):
                 self.voice_channel(interaction)
-                player = self.player(interaction.guild_id)
-                if player and not isinstance(player, NativePlayer) and (player.current or player.queue or player.starting):
-                    raise ValueError("Finish the current queue or use /music stop before importing a playlist.")
-                tracks = []
-                # Bound request concurrency and total work. No arbitrary audio URLs.
-                for recording in recordings:
-                    try:
-                        candidates = await search_tracks(recording.query, recording)
-                    except Exception:
-                        candidates = []
-                    if candidates:
-                        tracks.append(candidates[0])
-                    await asyncio.sleep(.2)
-                if not tracks:
-                    raise ValueError("No matching public recordings were found in your playlist.")
                 added = await self.enqueue(interaction, tracks, "audius")
                 await self.reply(interaction, embed=music_embed("Playlist imported",
                     f"Queued **{len(added)} of {len(recordings)}** requested songs. "
