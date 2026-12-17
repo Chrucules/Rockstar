@@ -349,6 +349,114 @@ class FoundationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await c.fetchval("SELECT amount FROM rc_payout_totals WHERE operation_id=$1",str(i.id)+":result"),expected)
             self.assertFalse(await c.fetchval("SELECT 1 FROM rc_mines"))
 
+    def component_interaction(self,user):
+        """Model discord.py's distinction between SEND and EDIT."""
+        import discord
+        i=self.interaction(user)
+        def message():
+            return SimpleNamespace(edit=AsyncMock(side_effect=lambda **kw: message()))
+        async def send(*args,**kwargs):
+            if "view" in kwargs and not isinstance(kwargs["view"],discord.ui.View):
+                raise TypeError("Webhook.send requires a View, not None")
+            return message()
+        i.followup.send=AsyncMock(side_effect=send)
+        i.edit_original_response=AsyncMock(side_effect=lambda **kw: message())
+        i.response.send_message=AsyncMock()
+        return i
+
+    async def test_blackjack_real_button_callbacks_update_and_finish(self):
+        from cogs.blackjack import Blackjack
+        cog=Blackjack(self.bot)
+        start=self.component_interaction(10)
+        # Player 10+2, dealer 10+7; hit 8 -> 20; stand wins.
+        with patch("cogs.blackjack.deck",return_value=[8,7,10,2,10]):
+            await cog.blackjack.callback(cog,start,100)
+        view=start.followup.send.call_args.kwargs["view"]
+        hit=next(b for b in view.children if b.label=="Hit")
+        wrong=self.component_interaction(20)
+        self.assertFalse(await view.interaction_check(wrong))
+        pressed=self.component_interaction(10)
+        await hit.callback(pressed)
+        pressed.response.defer.assert_awaited_once_with(ephemeral=True,thinking=False)
+        new_view=pressed.edit_original_response.call_args.kwargs["view"]
+        self.assertIn("20",pressed.edit_original_response.call_args.kwargs["embed"].description)
+        self.assertTrue(view.is_finished())
+        stale=self.component_interaction(10)
+        await hit.callback(stale)
+        self.assertIn("outdated",stale.followup.send.call_args.kwargs["embed"].description)
+        stale.edit_original_response.assert_not_awaited()
+        stand=self.component_interaction(10)
+        await next(b for b in new_view.children if b.label=="Stand").callback(stand)
+        self.assertIsNone(stand.edit_original_response.call_args.kwargs["view"])
+        self.assertIn("You win!",stand.edit_original_response.call_args.kwargs["embed"].description)
+        self.assertEqual((await self.db.balance(1,10))["wallet"],1100)
+        again=self.component_interaction(10)
+        await next(b for b in new_view.children if b.label=="Stand").callback(again)
+        self.assertIn("No active",again.followup.send.call_args.kwargs["embed"].description)
+        self.assertEqual((await self.db.balance(1,10))["wallet"],1100)
+
+    async def test_blackjack_natural_and_insufficient_funds_send_without_view(self):
+        from cogs.blackjack import Blackjack
+        cog=Blackjack(self.bot)
+        natural=self.component_interaction(10)
+        with patch("cogs.blackjack.deck",return_value=[7,10,1,13]):
+            await cog.blackjack.callback(cog,natural,100)
+        self.assertNotIn("view",natural.followup.send.call_args.kwargs)
+        self.assertIn("250 RC",natural.followup.send.call_args.kwargs["embed"].description)
+        rejected=self.component_interaction(10)
+        await cog.blackjack.callback(cog,rejected,1000000)
+        self.assertNotIn("view",rejected.followup.send.call_args.kwargs)
+        self.assertIn("Insufficient funds",rejected.followup.send.call_args.kwargs["embed"].description)
+
+    async def test_mines_real_callbacks_refresh_cashout_and_remove_boards(self):
+        from cogs.mines import Mines
+        cog=Mines(self.bot)
+        start=self.component_interaction(10)
+        await cog.start.callback(cog,start,100,1)
+        board,cash=[call.kwargs["view"] for call in start.followup.send.call_args_list]
+        self.assertEqual(len(board.children),25)
+        async with self.db.pool.acquire() as c:
+            await c.execute("UPDATE rc_mines SET bombs=ARRAY[25]")
+        old_cash_message=cash.message
+        other=self.component_interaction(20)
+        await board.children[0].callback(other)
+        other.response.send_message.assert_awaited_once()
+        reveal=self.component_interaction(10)
+        await board.children[0].callback(reveal)
+        refreshed=reveal.edit_original_response.call_args.kwargs["view"]
+        self.assertTrue(refreshed.children[0].disabled)
+        self.assertTrue(board.is_finished())
+        self.assertTrue(cash.is_finished())
+        self.assertIs(old_cash_message.edit.call_args.kwargs["view"],refreshed.partner)
+        stale=self.component_interaction(10)
+        await cash.children[0].callback(stale)
+        self.assertIn("Outdated",stale.followup.send.call_args.kwargs["embed"].description)
+        cashout=self.component_interaction(10)
+        await refreshed.partner.children[0].callback(cashout)
+        self.assertIsNone(cashout.edit_original_response.call_args.kwargs["view"])
+        self.assertIn("Cashed out",cashout.edit_original_response.call_args.kwargs["embed"].description)
+        self.assertIsNone(refreshed.message.edit.call_args.kwargs["view"])
+        self.assertTrue(refreshed.is_finished())
+        self.assertEqual((await self.db.balance(1,10))["wallet"],1001)
+
+    async def test_mines_bomb_and_missing_board_send_result(self):
+        from cogs.mines import Mines
+        cog=Mines(self.bot)
+        start=self.component_interaction(10)
+        await cog.start.callback(cog,start,100,1)
+        board=start.followup.send.call_args_list[0].kwargs["view"]
+        async with self.db.pool.acquire() as c:
+            await c.execute("UPDATE rc_mines SET bombs=ARRAY[1]")
+        hit=self.component_interaction(10)
+        await board.children[0].callback(hit)
+        self.assertIsNone(hit.edit_original_response.call_args.kwargs["view"])
+        self.assertIn("Mine hit",hit.edit_original_response.call_args.kwargs["embed"].description)
+        self.assertEqual((await self.db.balance(1,10))["wallet"],900)
+        missing=self.component_interaction(10)
+        await cog.status.callback(cog,missing)
+        self.assertNotIn("view",missing.followup.send.call_args.kwargs)
+        self.assertIn("No active game",missing.followup.send.call_args.kwargs["embed"].description)
+
     async def test_instant_game_replayed_interactions_do_not_award_twice(self):
         from cogs.casino import Casino
         from discord import app_commands
@@ -606,3 +714,4 @@ class FoundationTests(unittest.IsolatedAsyncioTestCase):
         async with self.db.pool.acquire() as c:
             self.assertEqual(await c.fetchval("SELECT count(*) FROM rc_cosmetic_unlocks"),1)
         self.assertEqual((await self.db.balance(1,20))["wallet"],800)
+

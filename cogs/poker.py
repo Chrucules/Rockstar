@@ -192,7 +192,7 @@ class Poker(commands.Cog):
             await c.execute("INSERT INTO rc_poker_results VALUES($1,$2,$3,$4,$5)",row["id"],g,int(p),row["buyin"],total)
             lines.append(f"<@{p}>: {total:,} RC returned")
         await c.execute("DELETE FROM rc_poker_tables WHERE id=$1",row["id"])
-        return "Hand finished.\\n"+"\\n".join(lines)
+        return "Hand finished.\n"+"\n".join(lines)
 
     @poker.command(name="act",description="Fold, check, call, raise or go all-in on your turn")
     @app_commands.choices(move=[app_commands.Choice(name=x,value=x) for x in ("fold","check","call","raise","all-in")])
@@ -295,4 +295,5 @@ def card_name(card):
 
 async def setup(bot):
     await bot.add_cog(Poker(bot))
+
 

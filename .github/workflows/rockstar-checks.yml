@@ -1,7 +1,7 @@
 name: Rockstar economy checks
 on:
   push:
-    branches: [rockstar-v2]
+    branches: [rockstar-v2, 'rockstar-v2-fix-*']
   pull_request:
     branches: [main]
 permissions:
@@ -29,4 +29,5 @@ jobs:
         run: python -m compileall -q bot.py cogs utils tests
       - name: Run economy tests
         run: python -m unittest discover -s tests -v
+
 
