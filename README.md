@@ -84,6 +84,9 @@ Python 3.12 and PostgreSQL are used by the integration tests.
    and YouTube playlist URLs cannot be imported. /music listenlinks opens official
    listening links and can launch Discord Watch Together; Spotify Listen Along
    uses connected Spotify accounts.
+   /music search lists selectable public Audius recordings (or trending tracks).
+   Audio startup is confirmed from decoded frames; failed or stalled recordings
+   advance without discarding unrelated queued tracks.
    Audius uses the official public API, excludes restricted tracks and
    streams through a bounded memory pipe. No arbitrary user HTTP URLs or
    Lavalink HTTP sources are enabled. Switching between native Audius

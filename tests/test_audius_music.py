@@ -106,3 +106,76 @@ class AudiusMusicTests(unittest.IsolatedAsyncioTestCase):
         await player.close()
         self.assertEqual(player.queue, [])
         self.assertTrue(player.closed)
+
+    async def test_search_retries_title_but_keeps_exact_recording(self):
+        correct = public_track(track_row())
+        unrelated = public_track(track_row(user={"name":"Other"}))
+        with patch("utils.audius_music.fetch_tracks", AsyncMock(side_effect=[[unrelated], [unrelated, correct]])) as fetch:
+            self.assertEqual(await search_tracks("Great Song by Artist Name"), [correct])
+            self.assertEqual(fetch.await_count, 2)
+            self.assertEqual(fetch.await_args.args[1]["query"], "Great Song")
+
+    async def test_eof_remains_eof_on_repeated_reads(self):
+        b = AudioBuffer()
+        await b.put(b"hello")
+        await b.put(None)
+        self.assertEqual(b.read(20), b"hello")
+        self.assertEqual(b.read(20), b"")
+        self.assertEqual(b.read(20), b"")
+
+    async def test_failed_tracks_do_not_discard_later_queue(self):
+        cog = SimpleNamespace(native_error=AsyncMock(), schedule_idle=lambda p:None, lock=lambda g: asyncio.Lock())
+        voice = SimpleNamespace(stop=lambda:None)
+        player = NativePlayer(1, voice, cog)
+        tracks = [public_track(track_row(id=f"track{i}")) for i in range(5)]
+        for t in tracks:
+            player.add(t)
+        self.addAsyncCleanup(player.close)
+        with patch("utils.audius_music.open_stream", AsyncMock(side_effect=RuntimeError("unavailable"))), patch.object(player,"retry_remaining") as retry:
+            await player.play()
+        self.assertEqual(player.queue, tracks[3:])
+        self.assertEqual(cog.native_error.await_count, 3)
+        retry.assert_called_once()
+        self.assertIsNone(player.current)
+        self.assertFalse(player.starting)
+
+    async def test_start_requires_audio_frames(self):
+        from unittest.mock import Mock
+        voice = SimpleNamespace(stop=Mock(), play=Mock())
+        cog = SimpleNamespace(native_error=AsyncMock(), schedule_idle=Mock(),
+                              lock=lambda g: asyncio.Lock(), announce_started=AsyncMock())
+        player = NativePlayer(1, voice, cog)
+        track = public_track(track_row())
+        player.add(track)
+        self.addAsyncCleanup(player.close)
+        client = SimpleNamespace(close=AsyncMock())
+        response = SimpleNamespace(release=Mock())
+        buffer_source = SimpleNamespace(frames=0, cleanup=Mock(), buffer=None)
+        def construct(original, buffer, volume):
+            buffer_source.buffer = buffer
+            return buffer_source
+        async def feed(buffer, client, response, first):
+            await asyncio.Event().wait()
+        with patch("utils.audius_music.open_stream", AsyncMock(return_value=(client,response,b"data"))), \
+             patch("utils.audius_music.discord.FFmpegPCMAudio"), \
+             patch("utils.audius_music.ManagedPCM", side_effect=construct), \
+             patch.object(AudioBuffer,"feed",feed), patch("utils.audius_music.START_TIMEOUT",0):
+            await player.play()
+        self.assertIsNone(player.current)
+        cog.announce_started.assert_not_awaited()
+        cog.native_error.assert_awaited_once_with(player,track)
+
+    async def test_premature_audio_eof_is_not_repeated(self):
+        from unittest.mock import Mock
+        cog = SimpleNamespace(native_error=AsyncMock(), schedule_idle=Mock(), lock=lambda g:asyncio.Lock())
+        voice = SimpleNamespace(stop=Mock())
+        p = NativePlayer(1,voice,cog)
+        p.current = public_track(track_row(duration=120))
+        p.set_loop(1)
+        track = p.current
+        source = SimpleNamespace(frames=500,buffer=AudioBuffer())
+        p.source = source
+        await p.finished(p.serial,None,source)
+        cog.native_error.assert_awaited_once_with(p,track)
+        self.assertEqual(p.loop,0)
+        self.assertEqual(p.queue,[])

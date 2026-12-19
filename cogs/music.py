@@ -13,7 +13,7 @@ import lavalink
 
 import config
 from utils.embeds import branded_embed
-from utils.audius_music import NativePlayer, search_tracks, probe_audio
+from utils.audius_music import NativePlayer, search_tracks, discover_tracks, probe_audio
 from utils.music_links import resolve_listen_request
 from utils.recording_match import MusicBrainz, parse_playlist, MAX_CSV_BYTES
 from utils.music_resolver import source_query, prepare_request, identify_request, resolve_tracks
@@ -76,6 +76,12 @@ class QueuedPlayer(lavalink.DefaultPlayer):
         except Exception:
             self._next = None
             raise
+
+    async def stop(self):
+        try:
+            await super().stop()
+        finally:
+            self._next = None
 
     async def handle_event(self, event):
         if isinstance(event, (lavalink.TrackExceptionEvent, lavalink.TrackStuckEvent)):
@@ -152,6 +158,10 @@ class AudioVoice(discord.VoiceProtocol):
                 await self.audio.player_manager.destroy(self.guild.id)
             except Exception:
                 log.warning("Music player cleanup failed")
+
+
+class NativeStartError(ValueError):
+    """A public recording was located but could not be decoded/started."""
 
 
 class MusicControls(discord.ui.View):
@@ -371,7 +381,7 @@ class Music(commands.Cog):
             except discord.HTTPException:
                 pass
 
-    @lavalink.listener(lavalink.TrackExceptionEvent)
+    @lavalink.listener(lavalink.TrackExceptionEvent, lavalink.TrackStuckEvent)
     async def track_error(self, event):
         event.player.store("failed_track", event.track)
         channel_id = event.player.fetch("text_channel")
@@ -404,7 +414,7 @@ class Music(commands.Cog):
                 await asyncio.sleep(120)
                 async with self.lock(player.guild_id):
                     guild = self.bot.get_guild(player.guild_id)
-                    if guild and guild.voice_client and self.player(player.guild_id) is player and not player.current and not player.queue:
+                    if guild and guild.voice_client and self.player(player.guild_id) is player and not player.current and not player.queue and not player.starting:
                         await self.disconnect_player(guild)
             except asyncio.CancelledError:
                 pass
@@ -490,27 +500,88 @@ class Music(commands.Cog):
             return
         await interaction.response.defer(thinking=True)
         try:
-            request = await identify_request(request, self.recordings)
-            # Search outside the voice lock. Check the current backend again at enqueue.
-            player = self.player(interaction.guild_id)
-            backend_in_use = None
-            if player and (player.current or player.queue or player.starting):
-                backend_in_use = "audius" if isinstance(player, NativePlayer) else "lavalink"
-            tracks, backend = await resolve_tracks(request, native_ready=self.native_ready,
-                                                   node=self.node, queue_backend=backend_in_use)
-            async with self.lock(interaction.guild_id):
-                tracks = await self.enqueue(interaction, tracks, backend)
-                await self.reply(interaction, embed=music_embed("Added to queue", track_label(tracks[0]) if len(tracks) == 1 else f"Added {len(tracks)} tracks."), ephemeral=False)
+            try:
+                request = await identify_request(request, self.recordings)
+                # Search outside the voice lock. Check the current backend again at enqueue.
+                player = self.player(interaction.guild_id)
+                backend_in_use = None
+                if player and (player.current or player.queue or player.starting):
+                    backend_in_use = "audius" if isinstance(player, NativePlayer) else "lavalink"
+                tracks, backend = await resolve_tracks(request, native_ready=self.native_ready,
+                                                       node=self.node, queue_backend=backend_in_use)
+            except ValueError as exc:
+                log.info("Music lookup unavailable: %s", type(exc).__name__)
+                await self.playback_unavailable(interaction, query, source, str(exc))
+                return
+            try:
+                async with self.lock(interaction.guild_id):
+                    tracks = await self.enqueue(interaction, tracks, backend)
+            except NativeStartError as exc:
+                # Only an automatic text/metadata search may try a different
+                # provider. Explicit Audius or direct-link requests stay exact.
+                if (source not in {"auto", "spotify", "youtube"} or backend != "audius"
+                        or not request.query.startswith("scsearch:") or not self.node_available()):
+                    await self.playback_unavailable(interaction, query, source, str(exc))
+                    return
+                try:
+                    tracks, backend = await resolve_tracks(request, native_ready=False, node=self.node)
+                    async with self.lock(interaction.guild_id):
+                        tracks = await self.enqueue(interaction, tracks, backend)
+                except ValueError as alternate:
+                    await self.playback_unavailable(interaction, query, source, str(alternate))
+                    return
+            await self.reply(interaction, embed=music_embed("Added to queue", track_label(tracks[0]) if len(tracks) == 1 else f"Added {len(tracks)} tracks."), ephemeral=False)
         except ValueError as exc:
             await self.reply(interaction, str(exc))
         except Exception as exc:
             log.warning("Music playback request failed: %s", type(exc).__name__)
             await self.reply(interaction, "Couldn't start playback. Check voice permissions and try another track.")
 
+    async def playback_unavailable(self, interaction, query, source, message):
+        # Keep official players available without pretending to have queued audio.
+        request = resolve_listen_request(query, source)
+        description = message + "\nTry /music search to choose an available public recording."
+        if request:
+            description += "\nYou can also open the official player using the buttons below."
+            await self.reply(interaction, embed=music_embed("No audio queued", description),
+                             view=ListeningLinks(request))
+        else:
+            await self.reply(interaction, description)
+
+    @music.command(name="search", description="Find selectable public tracks on Audius, or discover trending tracks")
+    @app_commands.describe(query="Song title or artist; leave blank to discover trending tracks")
+    async def search(self, interaction: discord.Interaction, query: str | None = None):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            tracks = await discover_tracks(query)
+            tracks = [t for t in tracks if t.uri != "https://audius.co"][:8]
+            if not tracks:
+                await self.reply(interaction, "No public recordings found. Try another title or artist.")
+                return
+            lines = [f"{i}. {track_label(t)} ({duration(t.duration)}) — [Audius link]({t.uri})"
+                     for i, t in enumerate(tracks, 1)]
+            await self.reply(interaction, embed=music_embed("Available public recordings",
+                "\n".join(lines) + "\n\nCopy the Audius link into /play to queue that specific recording."))
+        except ValueError as exc:
+            await self.reply(interaction, str(exc))
+        except Exception as exc:
+            log.warning("Music catalog search failed: %s", type(exc).__name__)
+            await self.reply(interaction, "The music catalog could not be reached. Try again shortly.")
+
     async def enqueue(self, interaction, tracks, backend):
         """Queue already-resolved audio; caller holds the guild playback lock."""
         player = self.player(interaction.guild_id)
         channel = self.voice_channel(interaction)
+        if player and not interaction.guild.voice_client:
+            # Discord dropped the previous connection. Never append to its stale
+            # queue or reuse a player tied to a disconnected voice client.
+            self.cancel_idle(interaction.guild_id)
+            if isinstance(player, NativePlayer):
+                self.native_players.pop(interaction.guild_id, None)
+                await player.close()
+            elif self.audio:
+                await self.audio.player_manager.destroy(interaction.guild_id)
+            player = None
         if player and (isinstance(player, NativePlayer) != (backend == "audius")):
             if player.current or player.queue or player.starting:
                 raise ValueError("Finish your current queue or use /music stop before switching playback providers.")
@@ -522,6 +593,8 @@ class Music(commands.Cog):
             raise ValueError("The queue is full (100 waiting tracks).")
         tracks = tracks[:capacity]
         if not interaction.guild.voice_client:
+            if backend == "lavalink" and not self.node_available():
+                raise ValueError("The alternate audio node disconnected. Try again shortly.")
             perms = channel.permissions_for(interaction.guild.me)
             if not perms.connect or not perms.speak:
                 raise ValueError("Rockstar needs Connect and Speak permissions in your voice channel.")
@@ -540,8 +613,8 @@ class Music(commands.Cog):
             player.add(track, requester=interaction.user.id)
         if not player.is_playing and not player.starting:
             await player.play(pause=False)
-            if isinstance(player, NativePlayer) and not player.current:
-                raise ValueError("Audius did not provide a playable audio stream. Try another track.")
+            if isinstance(player, NativePlayer) and not player.current and not player.queue:
+                raise NativeStartError("Audius did not provide a playable audio stream. Try /music search for another track.")
         return tracks
 
     @music.command(name="importplaylist", description="Queue matching public recordings from your own playlist CSV")
@@ -590,9 +663,7 @@ class Music(commands.Cog):
         if not config.BOT_ENABLED and interaction.user.id != config.OWNER_ID:
             await self.reply(interaction, "Rockstar is currently disabled.")
             return
-        if not self.available():
-            await self.reply(interaction, NO_MUSIC)
-            return
+        # Queue inspection and stop must still work after a provider outage.
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
             async with self.lock(interaction.guild_id):
@@ -688,7 +759,7 @@ class Music(commands.Cog):
         node = "Connected" if self.node_available() else "Unavailable"
         await self.reply(interaction, embed=music_embed("Music sources",
             f"**Spotify / YouTube** — Single links can identify recordings via MusicBrainz when indexed. Rockstar plays matching public audio, not Spotify or YouTube streams. /music listenlinks opens official players; /music importplaylist imports a song list CSV.\n\n"
-            f"**Audius** — {audius}\nAutomatic /play searches eligible public tracks first.\n\n"
+            f"**Audius** — {audius}\nAutomatic /play searches eligible public tracks first. /music search shows available recordings, and /music voicetest verifies the Discord connection.\n\n"
             f"**SoundCloud / Bandcamp** — {node}\nLinks and SoundCloud search may fail if the provider rejects playback. "
             "Playback availability depends on the original provider."))
 

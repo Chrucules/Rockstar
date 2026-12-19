@@ -111,3 +111,39 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
         call = i.followup.send.await_args.kwargs
         self.assertIn("music provider", call["embed"].description)
         self.assertNotIn("view", call)
+
+    async def test_search_shows_public_recording_links(self):
+        cog = Music(None)
+        cog.reply = AsyncMock()
+        i = SimpleNamespace(response=SimpleNamespace(defer=AsyncMock()))
+        track = SimpleNamespace(title="Example", author="Artist", duration=123000, uri="https://audius.co/artist/example")
+        with patch("cogs.music.discover_tracks", AsyncMock(return_value=[track])):
+            await cog.search.callback(cog,i,"Example")
+        card = cog.reply.await_args.kwargs["embed"]
+        self.assertIn("https://audius.co/artist/example",card.description)
+        self.assertIn("/play",card.description)
+
+    async def test_auto_unavailable_offers_official_players(self):
+        cog = Music(None)
+        cog.reply = AsyncMock()
+        await cog.playback_unavailable(object(),"Good Looking by Suki Waterhouse","auto","No matching recording.")
+        kwargs = cog.reply.await_args.kwargs
+        self.assertIn("No matching recording",kwargs["embed"].description)
+        self.assertEqual([b.label for b in kwargs["view"].children],["Search Spotify","Search YouTube","Watch Together"])
+        kwargs["view"].stop()
+
+    async def test_automatic_native_start_failure_tries_other_provider(self):
+        from cogs.music import NativeStartError
+        cog = Music(None)
+        cog.native_ready = True
+        cog.node = SimpleNamespace(available=True)
+        cog.voice_channel = Mock()
+        cog.reply = AsyncMock()
+        track = SimpleNamespace(title="Example",author="Artist")
+        cog.enqueue = AsyncMock(side_effect=[NativeStartError("no frames"),[track]])
+        i = SimpleNamespace(guild_id=1,response=SimpleNamespace(defer=AsyncMock()))
+        with patch("cogs.music.resolve_tracks", AsyncMock(side_effect=[([track],"audius"),([track],"lavalink")])) as resolve:
+            await cog.play_song(i,"Example by Artist")
+        self.assertEqual(cog.enqueue.await_count,2)
+        self.assertFalse(resolve.await_args.kwargs["native_ready"])
+        self.assertIn("Added to queue",cog.reply.await_args.kwargs["embed"].title)

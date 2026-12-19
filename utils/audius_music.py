@@ -16,12 +16,15 @@ from urllib.parse import urljoin, urlsplit
 import aiohttp
 import discord
 
-from utils.recording_match import choose_matches, requested_recording
+from utils.recording_match import choose_matches, normalize, requested_recording
 
 LOG = logging.getLogger(__name__)
 API = "https://api.audius.co/v1"
 TRACK_ID = re.compile(r"^[A-Za-z0-9]{1,32}$")
 MAX_STREAM_SECONDS = 4 * 3600
+STREAM_OPEN_TIMEOUT = 20
+START_TIMEOUT = 10
+STALL_TIMEOUT = 25
 
 
 class PublicResolver(aiohttp.abc.AbstractResolver):
@@ -110,7 +113,7 @@ def public_track(data):
 
 
 def words(text):
-    return set(re.findall(r"\w+", text.casefold()))
+    return set(normalize(text).split())
 
 
 def matches_query(track, search):
@@ -144,7 +147,27 @@ async def search_tracks(query, recording=None):
         return await fetch_tracks("/tracks", {"permalink": parsed.path.rstrip("/")})
     terms = re.sub(r"\s+by\s+", " ", query, count=1, flags=re.IGNORECASE)
     tracks = await fetch_tracks("/tracks/search", {"query": terms, "limit": "15"})
-    return choose_matches([track for track in tracks if matches_query(track, query)], recording)
+    matches = choose_matches([track for track in tracks if matches_query(track, query)], recording)
+    # Artist/title queries may be indexed by title alone. Broaden the search,
+    # not the match: never silently substitute a different recording.
+    requested = recording or requested_recording(query)
+    if not matches and requested and normalize(requested.title) != normalize(terms):
+        tracks = await fetch_tracks("/tracks/search", {"query": requested.title, "limit": "30"})
+        matches = choose_matches([track for track in tracks if matches_query(track, query)], requested)
+    if requested is None:
+        matches.sort(key=lambda t: normalize(t.title) != normalize(query))
+    return matches
+
+
+async def discover_tracks(query=None):
+    """Return public recordings for the user to inspect and select explicitly."""
+    if query is None:
+        return await fetch_tracks("/tracks/trending", {"limit": "15"})
+    query = query.strip()
+    if not query or len(query) > 200 or "://" in query or any(ord(c) < 32 for c in query):
+        raise ValueError("Enter a song title or artist name (up to 200 characters).")
+    terms = re.sub(r"\s+by\s+", " ", query, count=1, flags=re.I)
+    return await fetch_tracks("/tracks/search", {"query": terms, "limit": "25"})
 
 
 async def open_stream(track, *, probe=False):
@@ -190,6 +213,7 @@ class AudioBuffer:
         self.closed = threading.Event()
         self.pending = bytearray()
         self.error = None
+        self.eof = False
 
     async def put(self, chunk):
         while not self.closed.is_set():
@@ -200,12 +224,13 @@ class AudioBuffer:
                 await asyncio.sleep(.04)
 
     def read(self, size):
-        while not self.closed.is_set() and not self.pending:
+        while not self.closed.is_set() and not self.eof and not self.pending:
             try:
                 chunk = self.chunks.get(timeout=.2)
             except queue.Empty:
                 continue
             if chunk is None:
+                self.eof = True
                 return b""
             self.pending.extend(chunk)
         if self.closed.is_set():
@@ -290,6 +315,7 @@ class NativePlayer:
         self.volume, self.loop, self.shuffle = 75, 0, False
         self.paused, self.starting = False, False
         self.source = self.feed_task = None
+        self.monitor_task = self.retry_task = None
         self.serial = 0
         self.closed = False
         self.elapsed, self.last_start = 0.0, 0.0
@@ -339,6 +365,9 @@ class NativePlayer:
 
     async def _dispose(self):
         self.serial += 1
+        monitor, self.monitor_task = self.monitor_task, None
+        if monitor and monitor is not asyncio.current_task():
+            monitor.cancel()
         if self.source:
             self.source.buffer.close()
         self.voice.stop()
@@ -353,6 +382,9 @@ class NativePlayer:
     async def close(self):
         self.closed = True
         self.queue.clear()
+        retry, self.retry_task = self.retry_task, None
+        if retry and retry is not asyncio.current_task():
+            retry.cancel()
         await self._dispose()
 
     async def skip(self):
@@ -361,6 +393,23 @@ class NativePlayer:
         await self._dispose()
         await self.play()
 
+    def retry_remaining(self):
+        """Yield the guild lock between bounded batches instead of dropping songs."""
+        if self.retry_task and not self.retry_task.done():
+            return
+        async def retry():
+            try:
+                await asyncio.sleep(.1)
+                async with self.cog.lock(self.guild_id):
+                    self.retry_task = None
+                    if not self.closed:
+                        await self.play()
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                LOG.exception("Music queue recovery failed")
+        self.retry_task = asyncio.create_task(retry())
+
     async def play(self, pause=False):
         if self.closed or self.current or self.starting:
             return
@@ -368,14 +417,16 @@ class NativePlayer:
             self.cog.schedule_idle(self)
             return
         self.starting = True
-        # Fail fast instead of stalling the entire queue on unavailable recordings.
+        # Limit the number of failures per lock acquisition. Preserve everything
+        # after the failed entries and continue in a fresh acquisition.
         for _ in range(min(3, len(self.queue))):
             index = random.randrange(len(self.queue)) if self.shuffle else 0
             track = self.queue.pop(index)
-            client = response = None
-            source = None
+            client = response = source = None
+            handed_to_voice = False
+            finished = asyncio.Event()
             try:
-                client, response, first = await open_stream(track)
+                client, response, first = await asyncio.wait_for(open_stream(track), STREAM_OPEN_TIMEOUT)
                 buffer = AudioBuffer()
                 source = ManagedPCM(discord.FFmpegPCMAudio(buffer, pipe=True, before_options="-nostdin -loglevel error -protocol_whitelist pipe,fd -f mp3",
                     options="-vn", stderr=subprocess.DEVNULL), buffer, self.volume / 100)
@@ -384,45 +435,72 @@ class NativePlayer:
                 self.serial += 1
                 serial = self.serial
                 loop = asyncio.get_running_loop()
-                def after(error):
+                def after(error, serial=serial, source=source, finished=finished):
+                    def complete():
+                        finished.set()
+                        asyncio.create_task(self.finished(serial, error, source))
                     if not loop.is_closed():
-                        loop.call_soon_threadsafe(lambda: asyncio.create_task(self.finished(serial, error, source)))
+                        loop.call_soon_threadsafe(complete)
                 self.current = track
                 self.elapsed, self.last_start, self.paused = 0.0, time.monotonic(), False
                 self.voice.play(source, after=after)
+                handed_to_voice = True
+                # Wait for actual PCM frames, not just an accepted HTTP response.
+                deadline = time.monotonic() + START_TIMEOUT
+                while source.frames < 5:
+                    if finished.is_set() or buffer.error or time.monotonic() >= deadline:
+                        raise RuntimeError("Audio did not start")
+                    await asyncio.sleep(.1)
                 self.starting = False
-                asyncio.create_task(self.confirm_started(serial, source))
+                self.monitor_task = asyncio.create_task(self.monitor_progress(serial, source))
+                asyncio.create_task(self.announce_if_current(serial))
                 return
-            except Exception as exc:
+            except (Exception, asyncio.CancelledError) as exc:
                 LOG.warning("Audius playback failed: %s", type(exc).__name__)
-                if source:
+                if source and not handed_to_voice:
                     source.cleanup()
-                if self.feed_task:
-                    self.feed_task.cancel()
-                    await asyncio.gather(self.feed_task, return_exceptions=True)
-                elif client:
+                if client and self.feed_task is None:
                     await client.close()
-                self.current = self.source = self.feed_task = None
+                await self._dispose()
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                self.starting = True
                 await self.cog.native_error(self, track)
         self.starting = False
-        self.queue.clear()
-        self.cog.schedule_idle(self)
+        if self.queue:
+            self.retry_remaining()
+        else:
+            self.cog.schedule_idle(self)
 
-    async def confirm_started(self, serial, source):
-        for _ in range(30):
-            await asyncio.sleep(.2)
-            if self.closed or self.serial != serial or self.current is None:
-                return
-            if source.frames > 5:
-                await self.cog.announce_started(self)
-                return
+    async def announce_if_current(self, serial):
+        if not self.closed and serial == self.serial and self.current:
+            await self.cog.announce_started(self)
+
+    async def monitor_progress(self, serial, source):
+        last_frames = source.frames
+        last_progress = time.monotonic()
+        try:
+            while not self.closed and self.serial == serial:
+                await asyncio.sleep(1)
+                if self.paused or source.frames != last_frames:
+                    last_frames = source.frames
+                    last_progress = time.monotonic()
+                elif time.monotonic() - last_progress >= STALL_TIMEOUT:
+                    LOG.warning("Music playback stalled; advancing queue")
+                    await self.finished(serial, RuntimeError("Audio stalled"), source)
+                    return
+        except asyncio.CancelledError:
+            pass
 
     async def finished(self, serial, error, source):
         async with self.cog.lock(self.guild_id):
             if self.closed or serial != self.serial:
                 return
             track = self.current
-            failed = error is not None or source.buffer.error or not source.frames
+            # Detect a prematurely truncated response even when the decoder
+            # reports a clean EOF; short tracks receive a generous tolerance.
+            early = bool(track and track.duration > 15000 and source.frames * 20 < track.duration - 8000)
+            failed = error is not None or source.buffer.error or not source.frames or early
             await self._dispose()
             if track:
                 if failed:
