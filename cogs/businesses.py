@@ -33,10 +33,25 @@ class Businesses(commands.Cog):
             result=str(exc)
         await interaction.followup.send(embed=branded_embed(section="Marketplace", title="⭐ Rockstar Businesses",description=result,color=0xFFD700),ephemeral=True)
 
+    async def charge(self,db,conn,g,u,operation,kind,cost):
+        """Spend from the locked wallet first, then the bank, in one ledger entry."""
+        account=await db.account(conn,g,u)
+        wallet=account["wallet"]
+        bank=account["bank"]
+        if wallet+bank<cost:
+            raise EconomyError(
+                f"Insufficient funds. Cost: {cost:,} RC | Wallet: {wallet:,} RC | "
+                f"Bank: {bank:,} RC | Shortfall: {cost-wallet-bank:,} RC."
+            )
+        wallet_used=min(wallet,cost)
+        bank_used=cost-wallet_used
+        await db.change(conn,g,u,operation,kind,-wallet_used,-bank_used)
+        return f"Paid from wallet: {wallet_used:,} RC | Bank: {bank_used:,} RC."
+
     @business.command(name="shop",description="View available businesses and daily income")
     async def shop(self,interaction:discord.Interaction):
         body="\n".join(f"**{k}** — {p:,} RC | {r:,} RC/day" for k,(p,r) in CATALOG.items())
-        await interaction.response.send_message(embed=branded_embed(section="Marketplace", title="⭐ Business shop",description=body,color=0xFFD700),ephemeral=True)
+        await interaction.response.send_message(embed=branded_embed(section="Marketplace", title="⭐ Business shop",description=body+"\n\nPurchases and upgrades use wallet funds first, then bank funds.",color=0xFFD700),ephemeral=True)
 
     @business.command(name="buy",description="Purchase one business of a given type")
     @app_commands.choices(kind=[app_commands.Choice(name=k,value=k) for k in CATALOG])
@@ -46,9 +61,9 @@ class Businesses(commands.Cog):
             row=await conn.fetchval("INSERT INTO rc_businesses(guild_id,user_id,kind) VALUES($1,$2,$3) ON CONFLICT DO NOTHING RETURNING kind",g,u,k)
             if row is None:
                 raise EconomyError("You already own this business.")
-            await db.change(conn,g,u,str(interaction.id),"business:buy",-CATALOG[k][0])
+            payment=await self.charge(db,conn,g,u,str(interaction.id),"business:buy",CATALOG[k][0])
             await record_assets(conn,g,u,"tycoon")
-            return f"Purchased **{k}** for {CATALOG[k][0]:,} RC."
+            return f"Purchased **{k}** for {CATALOG[k][0]:,} RC.\n{payment}"
         await self.run(interaction,action)
 
     @business.command(name="list",description="View your businesses")
@@ -94,10 +109,10 @@ class Businesses(commands.Cog):
             price,rate=CATALOG[k]
             cost=price*level//2
             earned=row["seconds"]*rate*level//86400
-            await db.change(c,g,u,str(interaction.id)+":upgrade","business:upgrade",-cost)
+            payment=await self.charge(db,c,g,u,str(interaction.id)+":upgrade","business:upgrade",cost)
             await db.payout(c,g,u,str(interaction.id)+":income","business:income",earned)
             await c.execute("UPDATE rc_businesses SET level=level+1,collected_at=now() WHERE guild_id=$1 AND user_id=$2 AND kind=$3",g,u,k)
-            return f"Upgraded {k} to level {level+1} for {cost:,} RC. Collected {earned:,} RC at the old rate. New daily income: {rate*(level+1):,} RC."
+            return f"Upgraded {k} to level {level+1} for {cost:,} RC. Collected {earned:,} RC at the old rate. New daily income: {rate*(level+1):,} RC.\n{payment}"
         await self.run(interaction,action)
 
     @business.command(name="sell",description="Sell a business and collect outstanding income")

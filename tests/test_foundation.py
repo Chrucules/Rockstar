@@ -660,6 +660,46 @@ class FoundationTests(unittest.IsolatedAsyncioTestCase):
         async with self.db.pool.acquire() as c:
             self.assertFalse(await c.fetchval("SELECT 1 FROM rc_businesses"))
 
+    async def test_business_purchases_use_bank_and_wallet_atomically(self):
+        from cogs.businesses import Businesses
+        from discord import app_commands
+        from utils.reconciliation import account_reconciliation
+        b=Businesses(self.bot)
+        technology=app_commands.Choice(name="technology",value="technology")
+        coffee=app_commands.Choice(name="coffee",value="coffee")
+        foodtruck=app_commands.Choice(name="foodtruck",value="foodtruck")
+        async with self.db.pool.acquire() as c,c.transaction():
+            await self.db.change(c,1,10,"bank-funded","owner:add",-1000,100003173)
+            await self.db.change(c,1,20,"split-funded","owner:add",0,24000)
+        purchase=self.interaction(10)
+        await b.buy.callback(b,purchase,technology)
+        self.assertEqual(await self.db.balance(1,10),{"wallet":0,"bank":75003173})
+        self.assertIn("Bank: 25,000,000 RC",purchase.followup.send.call_args.kwargs["embed"].description)
+        await b.buy.callback(b,self.interaction(10),technology)
+        self.assertEqual(await self.db.balance(1,10),{"wallet":0,"bank":75003173})
+        async with self.db.pool.acquire() as c:
+            await c.execute("UPDATE rc_businesses SET collected_at=now()+interval '1 hour' WHERE user_id=10 AND kind='technology'")
+        await b.upgrade.callback(b,self.interaction(10),technology)
+        self.assertEqual(await self.db.balance(1,10),{"wallet":0,"bank":62503173})
+        await b.buy.callback(b,self.interaction(20),coffee)
+        self.assertEqual(await self.db.balance(1,20),{"wallet":0,"bank":0})
+        failed=self.interaction(20)
+        await b.buy.callback(b,failed,foodtruck)
+        self.assertIn("Shortfall: 15,000 RC",failed.followup.send.call_args.kwargs["embed"].description)
+        async with self.db.pool.acquire() as c,c.transaction():
+            self.assertFalse(await c.fetchval("SELECT 1 FROM rc_businesses WHERE user_id=20 AND kind='foodtruck'"))
+            self.assertEqual(await c.fetchval("SELECT level FROM rc_businesses WHERE user_id=10 AND kind='technology'"),2)
+            row=await c.fetchrow("SELECT wallet_delta,bank_delta FROM rc_ledger WHERE user_id=20 AND kind='business:buy'")
+            self.assertEqual(dict(row),{"wallet_delta":-1000,"bank_delta":-24000})
+            await c.execute("INSERT INTO rc_account_controls(guild_id,user_id,frozen) VALUES(1,10,TRUE)")
+            self.assertEqual(await account_reconciliation(c,1),[])
+        frozen=self.interaction(10)
+        await b.buy.callback(b,frozen,coffee)
+        self.assertIn("frozen",frozen.followup.send.call_args.kwargs["embed"].description)
+        self.assertEqual(await self.db.balance(1,10),{"wallet":0,"bank":62503173})
+        async with self.db.pool.acquire() as c:
+            self.assertFalse(await c.fetchval("SELECT 1 FROM rc_businesses WHERE user_id=10 AND kind='coffee'"))
+
     async def test_crime_reward_overflow_reserved_and_replay_rejected(self):
         from cogs.rewards_extra import RewardsExtra
         cog=RewardsExtra(self.bot)
