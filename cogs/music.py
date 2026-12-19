@@ -18,6 +18,7 @@ from utils.music_links import resolve_listen_request
 from utils.recording_match import MusicBrainz, parse_playlist, MAX_CSV_BYTES
 from utils.music_resolver import source_query, prepare_request, identify_request, resolve_tracks
 from utils.voice_diagnostics import play_test_tone
+from utils.youtube_music import resolve_test_track, ready as youtube_test_ready
 
 log = logging.getLogger(__name__)
 QUEUE_LIMIT = 100
@@ -269,6 +270,7 @@ class Music(commands.Cog):
                     discord.opus.load_opus("libopus.so.0")
                 self.native_ready = True
                 print("Rockstar Music: native encrypted voice and FFmpeg ready", flush=True)
+                print(f"Rockstar Music: YouTube test dependencies {'ready' if youtube_test_ready() else 'unavailable'}", flush=True)
                 self.probe_task = asyncio.create_task(self.verify_audius())
             except Exception as exc:
                 print(f"Rockstar Music: native voice unavailable ({type(exc).__name__})", flush=True)
@@ -614,7 +616,7 @@ class Music(commands.Cog):
         if not player.is_playing and not player.starting:
             await player.play(pause=False)
             if isinstance(player, NativePlayer) and not player.current and not player.queue:
-                raise NativeStartError("Audius did not provide a playable audio stream. Try /music search for another track.")
+                raise NativeStartError("The provider did not supply playable audio. No audio was queued.")
         return tracks
 
     @music.command(name="importplaylist", description="Queue matching public recordings from your own playlist CSV")
@@ -721,6 +723,42 @@ class Music(commands.Cog):
             log.warning("Music control failed: %s", type(exc).__name__)
             await self.reply(interaction, "Couldn't complete that music action. Try again.")
 
+    @music.command(name="youtubetest", description="Owner experiment: play one authorized YouTube video")
+    @app_commands.describe(url="Single public video link (up to 10 minutes)",
+                           authorized="You have the requisite permission to stream this audio")
+    @app_commands.checks.cooldown(1, 60.0, key=lambda i: i.user.id)
+    async def youtubetest(self, interaction: discord.Interaction, url: str, authorized: bool):
+        if interaction.user.id != config.OWNER_ID:
+            await self.reply(interaction, "Only the Rockstar owner can run this experiment.")
+            return
+        if not authorized:
+            await self.reply(interaction, "Only test media you have authorization to stream in Discord.")
+            return
+        if not self.native_ready or not youtube_test_ready():
+            await self.reply(interaction, "The experimental YouTube runtime is unavailable.")
+            return
+        try:
+            self.voice_channel(interaction)
+            if interaction.guild.voice_client:
+                raise ValueError("Use /music stop first. The test must not interrupt an existing queue.")
+        except ValueError as exc:
+            await self.reply(interaction, str(exc))
+            return
+        await interaction.response.defer(thinking=True)
+        try:
+            track = await resolve_test_track(url)
+            async with self.lock(interaction.guild_id):
+                if interaction.guild.voice_client:
+                    raise ValueError("Use /music stop first. A voice session started during lookup.")
+                await self.enqueue(interaction, [track], "audius")
+            await self.reply(interaction, embed=music_embed("YouTube test started", track_label(track) +
+                "\nTell us whether you can hear the audio."), ephemeral=False)
+        except ValueError as exc:
+            await self.reply(interaction, str(exc))
+        except Exception as exc:
+            log.warning("YouTube test failed: %s", type(exc).__name__)
+            await self.reply(interaction, "The experimental source could not start. No playable audio was confirmed.")
+
     @music.command(name="voicetest", description="Play a short original test tone to verify Discord voice")
     @app_commands.checks.cooldown(1, 30.0, key=lambda i: i.guild_id)
     async def voicetest(self, interaction: discord.Interaction):
@@ -758,7 +796,7 @@ class Music(commands.Cog):
         audius = "Audio verified" if self.audius_verified else ("Ready; audio not verified" if self.native_ready else "Unavailable")
         node = "Connected" if self.node_available() else "Unavailable"
         await self.reply(interaction, embed=music_embed("Music sources",
-            f"**Spotify / YouTube** — Single links can identify recordings via MusicBrainz when indexed. Rockstar plays matching public audio, not Spotify or YouTube streams. /music listenlinks opens official players; /music importplaylist imports a song list CSV.\n\n"
+            f"**Spotify / YouTube** — Regular /play links identify recordings via MusicBrainz when indexed. The owner-only /music youtubetest is separate and requires permission to stream the video. Rockstar otherwise plays matching public audio, not Spotify or YouTube streams. /music listenlinks opens official players; /music importplaylist imports a song list CSV.\n\n"
             f"**Audius** — {audius}\nAutomatic /play searches eligible public tracks first. /music search shows available recordings, and /music voicetest verifies the Discord connection.\n\n"
             f"**SoundCloud / Bandcamp** — {node}\nLinks and SoundCloud search may fail if the provider rejects playback. "
             "Playback availability depends on the original provider."))

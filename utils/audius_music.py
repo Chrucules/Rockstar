@@ -17,6 +17,7 @@ import aiohttp
 import discord
 
 from utils.recording_match import choose_matches, normalize, requested_recording
+from utils.youtube_music import YouTubeTestTrack, is_media_url
 
 LOG = logging.getLogger(__name__)
 API = "https://api.audius.co/v1"
@@ -171,7 +172,9 @@ async def discover_tracks(query=None):
 
 
 async def open_stream(track, *, probe=False):
-    """Use only the official ID-based endpoint; never feed arbitrary URLs to FFmpeg."""
+    """Use trusted provider endpoints; never feed arbitrary URLs to FFmpeg."""
+    if isinstance(track, YouTubeTestTrack):
+        return await open_youtube_test_stream(track)
     if not TRACK_ID.fullmatch(track.identifier):
         raise ValueError("Invalid Audius track ID.")
     client = session(aiohttp.ClientTimeout(total=None, connect=12, sock_read=20))
@@ -201,6 +204,40 @@ async def open_stream(track, *, probe=False):
                 raise RuntimeError("Provider returned no audio")
             return client, resp, first
         raise RuntimeError("Too many audio redirects")
+    except BaseException:
+        await client.close()
+        raise
+
+
+async def open_youtube_test_stream(track):
+    """Fetch only the short-lived, extractor-returned Google audio URL."""
+    client = session(aiohttp.ClientTimeout(total=None, connect=10, sock_read=15))
+    url = track.media_url
+    try:
+        for _ in range(3):
+            if not is_media_url(url):
+                raise ValueError("Invalid YouTube media location.")
+            public_https(url)
+            resp = await client.get(url, headers=track.headers, allow_redirects=False)
+            if resp.status in (301, 302, 303, 307, 308):
+                location = resp.headers.get("Location")
+                resp.release()
+                if not location:
+                    raise RuntimeError("Missing audio redirect")
+                url = urljoin(url, location)
+                continue
+            if resp.status not in (200, 206):
+                resp.release()
+                raise RuntimeError("YouTube rejected the media request")
+            if resp.content_type not in ("audio/webm", "video/webm", "application/octet-stream"):
+                resp.release()
+                raise RuntimeError("YouTube did not return WebM media")
+            first = await resp.content.read(32768)
+            if not first:
+                resp.release()
+                raise RuntimeError("YouTube returned no audio")
+            return client, resp, first
+        raise RuntimeError("Too many media redirects")
     except BaseException:
         await client.close()
         raise
@@ -428,7 +465,8 @@ class NativePlayer:
             try:
                 client, response, first = await asyncio.wait_for(open_stream(track), STREAM_OPEN_TIMEOUT)
                 buffer = AudioBuffer()
-                source = ManagedPCM(discord.FFmpegPCMAudio(buffer, pipe=True, before_options="-nostdin -loglevel error -protocol_whitelist pipe,fd -f mp3",
+                media_format = "matroska" if isinstance(track, YouTubeTestTrack) else "mp3"
+                source = ManagedPCM(discord.FFmpegPCMAudio(buffer, pipe=True, before_options=f"-nostdin -loglevel error -protocol_whitelist pipe,fd -f {media_format}",
                     options="-vn", stderr=subprocess.DEVNULL), buffer, self.volume / 100)
                 self.feed_task = asyncio.create_task(buffer.feed(client, response, first))
                 self.source = source
@@ -456,7 +494,7 @@ class NativePlayer:
                 asyncio.create_task(self.announce_if_current(serial))
                 return
             except (Exception, asyncio.CancelledError) as exc:
-                LOG.warning("Audius playback failed: %s", type(exc).__name__)
+                LOG.warning("Native playback failed (%s): %s", getattr(track, "source_name", "unknown"), type(exc).__name__)
                 if source and not handed_to_voice:
                     source.cleanup()
                 if client and self.feed_task is None:

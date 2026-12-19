@@ -77,7 +77,7 @@ Python 3.12 and PostgreSQL are used by the integration tests.
    voice. Use "song by artist" for exact title/artist matching. Spotify track and
    YouTube video links are resolved using independent MusicBrainz open metadata
    when indexed, with duration and available ISRC checks; no Spotify or YouTube
-   audio is extracted, and not all songs can be found. MusicBrainz API usage is
+   audio is extracted by regular /play, and not all songs can be found. MusicBrainz API usage is
    rate-limited; commercial users need an appropriate MusicBrainz plan.
    /music importplaylist accepts a user-supplied UTF-8 CSV with title,artist
    and optional duration_ms,isrc columns (25 songs maximum). Direct Spotify
@@ -94,6 +94,13 @@ Python 3.12 and PostgreSQL are used by the integration tests.
    /music voicetest sends a quiet two-second original tone into a voice
    channel, independent of any music service. The resolver distinguishes
    unsupported audio formats, access rejection, and missing recordings.
+   Owner-only /music youtubetest accepts one authorized, unrestricted YouTube
+   video (up to 10 minutes), using the pinned yt-dlp release, Node 24 and native
+   FFmpeg playback. Ordinary /play behavior is unchanged. No account cookies
+   or credentials are used; rejected requests fail instead of bypassing access
+   restrictions. The signed audio URL stays in process memory and is never
+   exposed to chat. The command is experimental; provider availability and
+   suitable WebM/Opus audio are not guaranteed.
    Command handling lives in cogs/music.py; source selection in
    utils/music_resolver.py; recording metadata in utils/recording_match.py;
    native playback in utils/audius_music.py.
