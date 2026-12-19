@@ -94,7 +94,7 @@ Python 3.12 and PostgreSQL are used by the integration tests.
    /music voicetest sends a quiet two-second original tone into a voice
    channel, independent of any music service. The resolver distinguishes
    unsupported audio formats, access rejection, and missing recordings.
-   Owner-only /music youtubetest accepts one authorized, unrestricted YouTube
+   Owner-only /youtubetest (alias /music youtubetest) accepts one authorized, unrestricted YouTube
    video (up to 10 minutes), using the pinned yt-dlp release, Node 24 and native
    FFmpeg playback. Ordinary /play behavior is unchanged. No account cookies
    or credentials are used; rejected requests fail instead of bypassing access

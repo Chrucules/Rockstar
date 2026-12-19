@@ -109,14 +109,17 @@ class YoutubeTests(unittest.IsolatedAsyncioTestCase):
         i=SimpleNamespace(user=SimpleNamespace(id=config.OWNER_ID+1),guild_id=1,
             guild=SimpleNamespace(voice_client=None),response=SimpleNamespace(defer=AsyncMock()))
         resolver=AsyncMock(return_value=track_from_result(row(),URL,ID))
-        with patch.dict(cog.youtubetest.callback.__globals__,{"resolve_test_track":resolver,"youtube_test_ready":lambda:True}):
+        with patch.dict(cog.run_youtube_test.__func__.__globals__,{"resolve_test_track":resolver,"youtube_test_ready":lambda:True}):
             await cog.youtubetest.callback(cog,i,URL,True)
             resolver.assert_not_awaited()
             i.user.id=config.OWNER_ID
             await cog.youtubetest.callback(cog,i,URL,False)
             resolver.assert_not_awaited()
+            await cog.youtube_test_alias.callback(cog,i,URL,True)
             await cog.youtubetest.callback(cog,i,URL,True)
         resolver.assert_awaited_once_with(URL)
         cog.enqueue.assert_awaited_once()
         self.assertEqual(cog.enqueue.await_args.args[2],"audius")
-        self.assertEqual(cog.reply.await_args.kwargs["embed"].title,"YouTube test started")
+        self.assertTrue(any(call.kwargs.get("embed") and call.kwargs["embed"].title == "YouTube test started"
+                            for call in cog.reply.await_args_list))
+        self.assertIn("Wait", cog.reply.await_args.args[1])

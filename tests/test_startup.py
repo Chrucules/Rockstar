@@ -29,7 +29,9 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                     bot.tree.add_command(cmd)
         names={c.name for c in bot.tree.get_commands()}
         self.assertLessEqual(len(names),100)
-        self.assertTrue({"help","balance","economyadmin","blackjack","autorole","cosmetic","trade","wordle","giveaway","play","music"}<=names)
+        self.assertTrue({"help","balance","economyadmin","blackjack","autorole","cosmetic","trade","wordle","giveaway","play","music","youtubetest"}<=names)
+        music=bot.tree.get_command("music")
+        self.assertIsNotNone(music.get_command("youtubetest"))
         self.assertTrue({"skip","queue","pause","resume","stop","volume"}.isdisjoint(names))
         fake=SimpleNamespace(cogs=cogs,get_cog=cogs.get)
         public=catalog(fake,False)

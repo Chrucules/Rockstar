@@ -252,6 +252,7 @@ class Music(commands.Cog):
         self.native_checked = False
         self.probe_task = None
         self.audius_verified = False
+        self.youtube_test_cooldown = commands.Cooldown(1, 60.0)
         self.recordings = MusicBrainz()
 
     def lock(self, guild_id):
@@ -723,11 +724,20 @@ class Music(commands.Cog):
             log.warning("Music control failed: %s", type(exc).__name__)
             await self.reply(interaction, "Couldn't complete that music action. Try again.")
 
+    @app_commands.command(name="youtubetest", description="Owner experiment: play one authorized YouTube video")
+    @app_commands.guild_only()
+    @app_commands.describe(url="Single public video link (up to 10 minutes)",
+                           authorized="You have the requisite permission to stream this audio")
+    async def youtube_test_alias(self, interaction: discord.Interaction, url: str, authorized: bool):
+        await self.run_youtube_test(interaction, url, authorized)
+
     @music.command(name="youtubetest", description="Owner experiment: play one authorized YouTube video")
     @app_commands.describe(url="Single public video link (up to 10 minutes)",
                            authorized="You have the requisite permission to stream this audio")
-    @app_commands.checks.cooldown(1, 60.0, key=lambda i: i.user.id)
     async def youtubetest(self, interaction: discord.Interaction, url: str, authorized: bool):
+        await self.run_youtube_test(interaction, url, authorized)
+
+    async def run_youtube_test(self, interaction, url, authorized):
         if interaction.user.id != config.OWNER_ID:
             await self.reply(interaction, "Only the Rockstar owner can run this experiment.")
             return
@@ -743,6 +753,10 @@ class Music(commands.Cog):
                 raise ValueError("Use /music stop first. The test must not interrupt an existing queue.")
         except ValueError as exc:
             await self.reply(interaction, str(exc))
+            return
+        retry = self.youtube_test_cooldown.update_rate_limit()
+        if retry:
+            await self.reply(interaction, f"Wait {retry:.0f} seconds before another YouTube test.")
             return
         await interaction.response.defer(thinking=True)
         try:

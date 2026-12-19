@@ -80,6 +80,13 @@ class Rockstar(commands.Bot):
         else:
             synced = await self.tree.sync()
             print(f"Synced {len(synced)} commands globally")
+        registered_names = {command.name for command in synced}
+        music = next((command for command in synced if command.name == "music"), None)
+        music_options = {option.name for option in getattr(music, "options", [])}
+        if "youtubetest" in registered_names:
+            print("Discord confirmed /youtubetest in synced command list", flush=True)
+        if "youtubetest" in music_options:
+            print("Discord confirmed /music youtubetest in synced music group", flush=True)
 
 
 bot = Rockstar()
