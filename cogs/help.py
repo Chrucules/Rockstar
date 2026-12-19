@@ -11,7 +11,6 @@ CATEGORIES = (
     ("Assets", ("Businesses","Stocks","Shop","Cosmetics"),"💎"),
     ("Entertainment", ("Entertainment","FunGames"),"🎮"),
     ("Giveaways", ("Giveaways",),"🎉"),
-    ("Music", ("Music",),"🎵"),
     ("Owner", ("Owner","Eval","EconomyAdmin"),"👑"),
 )
 PAGE_SIZE=9
@@ -127,4 +126,5 @@ class Help(commands.Cog):
 
 async def setup(bot):
     await bot.add_cog(Help(bot))
+
 

@@ -41,7 +41,7 @@
 - [ ] Restart during a persistent game/trade and verify recovery.
 - [ ] Check `/economyadmin reconcile`; investigate unexplained balances
       rather than automatically adjusting them.
-- [ ] Verify music is optional and roulette, crash, or baccarat commands do not return.
+- [ ] Verify music, roulette, crash, and baccarat commands are absent.
 
 ## 3. Production cutover (owner approval required)
 
@@ -71,4 +71,3 @@ without a deliberate data recovery plan.
 Safety snapshots made by v2 live in PostgreSQL. A pre-v2 build that expects
 SQLite cannot restore newly created v2 snapshots. Resolve active safety
 sessions using a compatible v2 build before a rollback where possible.
-
