@@ -18,7 +18,7 @@ def display_game(game):
 
 # Canceled stakes never match a result ID.
 LEDGER_OUTCOMES = f"""
-SELECT {game_case('s')} AS game,-s.wallet_delta AS stake,
+SELECT {game_case('s')} AS game,(-s.wallet_delta-s.bank_delta) AS stake,
        coalesce(t.amount,r.wallet_delta+coalesce(p.amount,0)) AS returned,
        r.created_at AS ended_at
 FROM rc_ledger s JOIN rc_ledger r ON r.guild_id=s.guild_id AND r.user_id=s.user_id
@@ -26,7 +26,7 @@ FROM rc_ledger s JOIN rc_ledger r ON r.guild_id=s.guild_id AND r.user_id=s.user_
   AND r.operation_id=replace(s.operation_id,':stake',':result')
 LEFT JOIN rc_payout_totals t ON t.operation_id=r.operation_id
 LEFT JOIN rc_pending_payouts p ON p.operation_id=r.operation_id
-WHERE s.guild_id=$1 AND s.user_id=$2 AND s.wallet_delta<0 AND s.kind IN
+WHERE s.guild_id=$1 AND s.user_id=$2 AND (s.wallet_delta<0 OR s.bank_delta<0) AND s.kind IN
     ('coinflip:stake','dice:stake','slots:stake','rps:stake','blackjack:stake','mines:stake')
 """
 
@@ -73,7 +73,7 @@ async def recent_outcomes(c,g,u,limit=10):
 
 async def credit_flows(c,g,u):
     return await c.fetch(f"""SELECT {game_case('l')} AS game,
-        sum(greatest(-l.wallet_delta,0)) AS stakes,
+        sum(greatest(-l.wallet_delta-l.bank_delta,0)) AS stakes,
         sum(greatest(coalesce(t.amount,l.wallet_delta+coalesce(p.amount,0)),0)) AS returns,
         sum(CASE WHEN l.kind LIKE '%:refund' OR l.operation_id LIKE 'rps:%:refund:%'
             THEN greatest(coalesce(t.amount,l.wallet_delta+coalesce(p.amount,0)),0) ELSE 0 END) AS refunds

@@ -57,7 +57,7 @@ class CoinflipDuel(commands.Cog):
             for player in players:
                 await db.account(c,g,player)
             for player in players:
-                await db.change(c,g,player,f"coinflip:{row['id']}:{player}:stake","coinflip:stake",-row["wager"])
+                await db.stake(c,g,player,f"coinflip:{row['id']}:{player}:stake","coinflip:stake",row["wager"])
             winner=secrets.choice(players)
             for player in players:
                 await db.payout(c,g,player,f"coinflip:{row['id']}:{player}:result","coinflip:result",row["wager"]*2 if player==winner else 0)

@@ -22,7 +22,7 @@ class Casino(commands.Cog):
             async with db.pool.acquire() as conn, conn.transaction():
                 guild, user = interaction.guild_id, interaction.user.id
                 op = str(interaction.id)
-                await db.change(conn, guild, user, op+":stake", game+":stake", -wager)
+                await db.stake(conn, guild, user, op+":stake", game+":stake", wager)
                 result, payout = outcome()
                 await db.payout(conn, guild, user, op+":result", game+":result", payout)
         except EconomyError as exc:

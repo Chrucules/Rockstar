@@ -98,7 +98,7 @@ class RPSDuel(commands.Cog):
                 for uid in players:
                     await db.account(c,row["guild_id"],uid)
                 for uid in players:
-                    await db.change(c,row["guild_id"],uid,f"rps:{row['id']}:stake:{uid}","rps:stake",-row["wager"])
+                    await db.stake(c,row["guild_id"],uid,f"rps:{row['id']}:stake:{uid}","rps:stake",row["wager"])
             await c.execute("UPDATE rc_rps_duels SET accepted=true WHERE id=$1",row["id"])
             return "Accepted. Both players can submit a private move."
         await self.run(interaction,action)

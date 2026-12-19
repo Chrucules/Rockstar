@@ -117,7 +117,7 @@ class Blackjack(commands.Cog):
                     cards=deck()
                     state={"player":[cards.pop(),cards.pop()],"dealer":[cards.pop(),cards.pop()],"deck":cards}
                     game=str(i.id)
-                    await db.change(c,g,u,game+":stake","blackjack:stake",-wager)
+                    await db.stake(c,g,u,game+":stake","blackjack:stake",wager)
                 else:
                     state=json.loads(row["state"])
                     game,wager=row["game_id"],row["wager"]

@@ -72,7 +72,7 @@ class Jackpot(commands.Cog):
             old=await c.fetchval("SELECT amount FROM rc_jackpot_entries WHERE round_id=$1 AND user_id=$2",row["id"],u) or 0
             if old+wager>1000000:
                 raise EconomyError("Maximum total entry is 1,000,000 RC.")
-            await db.change(c,g,u,str(interaction.id)+":stake","jackpot:stake",-wager)
+            await db.stake(c,g,u,str(interaction.id)+":stake","jackpot:stake",wager)
             await c.execute("INSERT INTO rc_jackpot_entries VALUES($1,$2,$3) ON CONFLICT(round_id,user_id) DO UPDATE SET amount=rc_jackpot_entries.amount+EXCLUDED.amount",row["id"],u,wager)
             total=await c.fetchval("SELECT sum(amount) FROM rc_jackpot_entries WHERE round_id=$1",row["id"])
             return f"Entry: {old+wager:,} RC | Pot: {total:,} RC | Current chance: {(old+wager)/total:.2%}. Closes <t:{int(row['expires'].timestamp())}:R>."

@@ -39,7 +39,9 @@ PostgreSQL (guild-scoped balances, ledger, games, assets, owner state)
 - `bot.py` loads the economy connection first, then all other cogs, and syncs
   commands only if every cog loads.
 - Account mutations, stakes and payouts use transactions and unique operation
-  IDs. Wallet overflow is retained for `/claimpayouts`.
+  IDs. Casino wagers use wallet credits first, then bank credits; daily limits
+  and statistics count both sources. Returns and refunds go to the wallet,
+  with overflow retained for `/claimpayouts`.
 - `/economyadmin reconcile` reports unexplained ledger differences without
   changing balances.
 - Existing `/lock` and `/unlock` save and restore the original @everyone

@@ -82,7 +82,7 @@ class Poker(commands.Cog):
             raise EconomyError("Leave your current table first.")
         if await c.fetchval("SELECT count(*) FROM rc_poker_seats WHERE table_id=$1",table["id"])>=6:
             raise EconomyError("Table full.")
-        await db.change(c,g,u,op,"poker:buyin",-table["buyin"])
+        await db.stake(c,g,u,op,"poker:buyin",table["buyin"])
         await c.execute("INSERT INTO rc_poker_seats VALUES($1,$2,$3,$4)",table["id"],g,u,table["buyin"])
 
     @poker.command(name="create",description="Create a six-seat poker lobby")

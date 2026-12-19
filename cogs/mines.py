@@ -122,7 +122,7 @@ class Mines(commands.Cog):
                 raise EconomyError("Finish your existing game first.")
             game=str(interaction.id)
             bombs=secrets.SystemRandom().sample(range(1,26),mines)
-            await db.change(c,g,u,game+":stake","mines:stake",-wager)
+            await db.stake(c,g,u,game+":stake","mines:stake",wager)
             await c.execute("INSERT INTO rc_mines VALUES($1,$2,$3,$4,$5,$6)",g,u,game,wager,bombs,[])
             return self.board([])+f"\n{mines} mines. Use /mines reveal or /mines cashout."
         await self.run(interaction,action)

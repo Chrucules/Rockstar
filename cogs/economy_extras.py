@@ -84,7 +84,7 @@ class EconomyExtras(commands.Cog):
         async with economy.db.pool.acquire() as conn:
             return await conn.fetch(f"""SELECT l.operation_id,{game_case('l')} AS game,
                 CASE WHEN l.operation_id LIKE 'rps:%:refund:%' THEN 'rps:refund' ELSE l.kind END AS kind,l.created_at,
-                CASE WHEN l.wallet_delta>=0 THEN coalesce(t.amount,l.wallet_delta+coalesce(p.amount,0)) ELSE l.wallet_delta END AS amount
+                CASE WHEN l.wallet_delta+l.bank_delta>=0 THEN coalesce(t.amount,l.wallet_delta+l.bank_delta+coalesce(p.amount,0)) ELSE l.wallet_delta+l.bank_delta END AS amount
                 FROM rc_ledger l LEFT JOIN rc_payout_totals t USING(operation_id)
                 LEFT JOIN rc_pending_payouts p USING(operation_id)
                 WHERE l.guild_id=$1 AND l.user_id=$2

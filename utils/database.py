@@ -44,6 +44,11 @@ CREATE INDEX IF NOT EXISTS rc_pending_active_idx
  ON rc_pending_payouts(guild_id,user_id,operation_id) WHERE amount>0;
 """ + PROGRESSION_SCHEMA + CONTROL_SCHEMA
 
+CASINO_STAKES = frozenset({
+    "coinflip:stake", "dice:stake", "slots:stake", "rps:stake",
+    "blackjack:stake", "mines:stake", "poker:buyin", "jackpot:stake",
+})
+
 class EconomyError(Exception):
     pass
 
@@ -113,6 +118,22 @@ class Database:
         async with self.pool.acquire() as conn, conn.transaction():
             return dict(await self.account(conn,guild,user))
 
+    async def stake(self, conn, guild, user, operation, kind, amount):
+        """Debit a fictional-credit wager, wallet first then bank, atomically."""
+        if kind not in CASINO_STAKES or type(amount) is not int or not 1 <= amount <= 1000000:
+            raise EconomyError("Invalid casino wager.")
+        row = await self.account(conn, guild, user)
+        wallet, bank = row["wallet"], row["bank"]
+        if wallet + bank < amount:
+            raise EconomyError(
+                f"Insufficient funds for <@{user}>. Wager: {amount:,} RC | "
+                f"Wallet: {wallet:,} RC | Bank: {bank:,} RC | "
+                f"Shortfall: {amount-wallet-bank:,} RC."
+            )
+        wallet_used = min(wallet, amount)
+        return await self.change(conn, guild, user, operation, kind,
+                                 -wallet_used, -(amount-wallet_used))
+
     async def change(self,conn,guild,user,operation,kind,wallet_delta,bank_delta=0):
         if type(wallet_delta) is not int or type(bank_delta) is not int or not operation or not kind:
             raise EconomyError("Invalid ledger operation.")
@@ -124,7 +145,7 @@ class Database:
         # already in flight and existing game settlements may complete.
         if maintenance and await conn.fetchval("SELECT maintenance FROM rc_economy_controls WHERE guild_id=$1",guild):
             raise EconomyError("The economy is in maintenance mode. New spending and reward claims are paused.")
-        if wallet_delta<0 and kind in ("coinflip:stake","dice:stake","slots:stake","rps:stake","blackjack:stake","mines:stake","poker:buyin","jackpot:stake"):
+        if kind in CASINO_STAKES and (wallet_delta < 0 or bank_delta < 0):
             # Missing settings means enabled. Avoid taking a shared write-row
             # lock while holding multiple player accounts, which can deadlock
             # with the first wager or a concurrent administrator toggle.
@@ -135,11 +156,14 @@ class Database:
             limits=await conn.fetchrow("SELECT daily_limit,coalesce(excluded_until>now(),FALSE) AS excluded FROM rc_casino_limits WHERE guild_id=$1 AND user_id=$2 FOR UPDATE",guild,user)
             if limits["excluded"]:
                 raise EconomyError("Your casino self-exclusion is active.")
-            used=await conn.fetchval("""SELECT coalesce(sum(-wallet_delta),0) FROM rc_ledger
+            used=await conn.fetchval("""SELECT coalesce(sum(-wallet_delta-bank_delta),0) FROM rc_ledger
                 WHERE guild_id=$1 AND user_id=$2 AND created_at>=date_trunc('day',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
-                AND wallet_delta<0 AND kind IN ('coinflip:stake','dice:stake','slots:stake','rps:stake','blackjack:stake','mines:stake','poker:buyin','jackpot:stake')""",guild,user)
-            if used-wallet_delta>limits["daily_limit"]:
-                raise EconomyError("Daily casino wager limit reached.")
+                AND (wallet_delta<0 OR bank_delta<0) AND kind IN ('coinflip:stake','dice:stake','slots:stake','rps:stake','blackjack:stake','mines:stake','poker:buyin','jackpot:stake')""",guild,user)
+            wager = -wallet_delta-bank_delta
+            if used+wager>limits["daily_limit"]:
+                remaining = max(0, limits["daily_limit"]-used)
+                raise EconomyError(f"Daily casino wager limit reached for <@{user}>. "
+                                   f"Remaining today: {remaining:,} RC | Wager: {wager:,} RC. Resets at midnight UTC.")
         wallet = row["wallet"] + wallet_delta
         bank = row["bank"] + bank_delta
         if not 0 <= wallet <= 1000000000 or not 0 <= bank <= 10000000000:
