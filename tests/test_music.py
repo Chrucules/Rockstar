@@ -117,7 +117,9 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
         cog.reply = AsyncMock()
         i = SimpleNamespace(response=SimpleNamespace(defer=AsyncMock()))
         track = SimpleNamespace(title="Example", author="Artist", duration=123000, uri="https://audius.co/artist/example")
-        with patch("cogs.music.discover_tracks", AsyncMock(return_value=[track])):
+        # Startup integration tests unload/reload Discord extensions. Patch
+        # the exact globals belonging to the callback being exercised.
+        with patch.dict(cog.search.callback.__globals__, {"discover_tracks": AsyncMock(return_value=[track])}):
             await cog.search.callback(cog,i,"Example")
         card = cog.reply.await_args.kwargs["embed"]
         self.assertIn("https://audius.co/artist/example",card.description)
@@ -133,8 +135,8 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
         kwargs["view"].stop()
 
     async def test_automatic_native_start_failure_tries_other_provider(self):
-        from cogs.music import NativeStartError
         cog = Music(None)
+        NativeStartError = cog.play_song.__func__.__globals__["NativeStartError"]
         cog.native_ready = True
         cog.node = SimpleNamespace(available=True)
         cog.voice_channel = Mock()
@@ -142,7 +144,8 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
         track = SimpleNamespace(title="Example",author="Artist")
         cog.enqueue = AsyncMock(side_effect=[NativeStartError("no frames"),[track]])
         i = SimpleNamespace(guild_id=1,response=SimpleNamespace(defer=AsyncMock()))
-        with patch("cogs.music.resolve_tracks", AsyncMock(side_effect=[([track],"audius"),([track],"lavalink")])) as resolve:
+        resolve = AsyncMock(side_effect=[([track],"audius"),([track],"lavalink")])
+        with patch.dict(cog.play_song.__func__.__globals__, {"resolve_tracks": resolve}):
             await cog.play_song(i,"Example by Artist")
         self.assertEqual(cog.enqueue.await_count,2)
         self.assertFalse(resolve.await_args.kwargs["native_ready"])
