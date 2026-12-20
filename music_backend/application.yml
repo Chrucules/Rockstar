@@ -3,9 +3,8 @@ server:
   address: 127.0.0.1
   port: 2333
 lavalink:
-  plugins:
-    - dependency: "dev.lavalink.youtube:youtube-plugin:1.18.2"
-      snapshot: false
+  # The pinned YouTube plugin jar is placed in this directory by Rockstar.
+  pluginsDir: "./plugins"
   server:
     password: "${ROCKSTAR_PRIVATE_AUDIO_PASSWORD}"
     sources:

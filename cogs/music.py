@@ -178,6 +178,8 @@ class Music(commands.Cog):
     @music.command(name="status", description="Check whether the experimental audio engine is available")
     async def status(self, interaction: discord.Interaction):
         state = "Ready (voice playback still needs testing)" if self.backend.ready else ("Disconnected — retry /play" if self.backend.state == "Ready" else self.backend.state)
+        if self.backend.ready:
+            state += "\nSources: " + ", ".join(self.backend.sources)
         await self.send(interaction, "Music status", state, True)
 
     @music.command(name="queue", description="Show the current song and upcoming tracks")
