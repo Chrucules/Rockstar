@@ -13,12 +13,12 @@ real money, purchasable currency, or redeemable for anything of monetary value.
 | Assets | Businesses, simulated stocks, shop, inventory, collectibles, gifting, trades and cosmetics |
 | Entertainment | 8-ball, would-you-rather, truth-or-dare, ship, number guessing, tic-tac-toe, connect four, hangman, Wordle-style guessing, trivia, quizzes, memes and fun-game stats |
 | Giveaways | Free entry, enter/leave buttons, live counts, automatic winner announcements, staff end/cancel/reroll, persistent across restarts |
+| Music (experimental) | /play for supported track names and URLs; /music status, queue, nowplaying, pause, resume, skip, stop, volume, shuffle and loop |
 | Existing server tools | Moderation, autorole, welcome/leave, utilities, owner controls, safety backup/restore, eval, help |
 | Owner economy controls | Balance adjustments, account inspection, freeze, maintenance, game cancellation and read-only reconciliation |
 
 The interactive `/help` catalog is generated from loaded slash commands.
-The current release candidate registers 90 top-level commands/groups across
-26 cogs; command groups contain additional subcommands. No music,
+The current release registers commands across loaded cogs; command groups contain additional subcommands. No
 roulette, crash, baccarat, XP leveling, or ticket system is included.
 
 ## Architecture
@@ -85,3 +85,25 @@ pass alone is not a full integration pass.
 See [DEPLOYMENT.md](DEPLOYMENT.md) for staging, verification and production
 cutover. The development branch is `rockstar-v2`; keep the live Railway
 service on its existing branch until the owner approves the rollout.
+
+
+## Experimental music
+
+Rockstar uses [Lavalink](https://github.com/lavalink-devs/Lavalink) 4.2.2 and
+Wavelink 3.5.2. Lavalink contains Lavaplayer, the playback engine used by
+[JMusicBot](https://github.com/jagrosh/MusicBot). No JMusicBot code or separate
+Discord bot is running. The official [YouTube source](https://github.com/lavalink-devs/youtube-source)
+plugin 1.18.2 is configured alongside SoundCloud and Bandcamp.
+
+Railpack installs Java 21. After Discord is ready, Rockstar downloads the pinned
+Lavalink release and starts a private node on 127.0.0.1 with a generated
+password. Old external Lavalink variables are ignored. Audio failures do not
+block the other cogs. Java increases Railway resource use; no separate API
+subscription or service is required.
+
+Test /music status, then join a regular voice channel and use /play with a
+song title or supported HTTPS URL. Try the SoundCloud search option if YouTube
+fails. A search result or a queued track is not proof of audible playback.
+The user must have rights to stream the selected audio. Unsupported URL
+hosts, direct HTTP streams, local files, and private addresses are rejected.
+Queues are in-memory and reset on restart.

@@ -80,9 +80,8 @@ class Rockstar(commands.Bot):
         else:
             synced = await self.tree.sync()
             print(f"Synced {len(synced)} commands globally")
-        retired = {"play", "music", "youtubetest", "skip", "queue", "pause", "resume", "stop", "volume"}
-        if retired.isdisjoint(command.name for command in synced):
-            print("Discord command sync: retired music commands absent", flush=True)
+        if {"play", "music"} <= {command.name for command in synced}:
+            print("Discord command sync: experimental music commands registered", flush=True)
 
 
 bot = Rockstar()
@@ -100,4 +99,3 @@ if __name__=="__main__":
     if not TOKEN or not TOKEN.strip():
         raise RuntimeError("DISCORD_TOKEN is required; set it in the deployment environment.")
     bot.run(TOKEN.strip())
-

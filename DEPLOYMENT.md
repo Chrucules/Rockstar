@@ -41,7 +41,7 @@
 - [ ] Restart during a persistent game/trade and verify recovery.
 - [ ] Check `/economyadmin reconcile`; investigate unexplained balances
       rather than automatically adjusting them.
-- [ ] Verify music, roulette, crash, and baccarat commands are absent.
+- [ ] Verify roulette, crash, and baccarat commands are absent. For experimental music, check /music status, /play in voice, and /music stop; verify audible playback separately from track lookup.
 
 ## 3. Production cutover (owner approval required)
 

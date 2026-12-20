@@ -1,0 +1,38 @@
+# Private experimental node: Lavaplayer (the same engine JMusicBot uses).
+server:
+  address: 127.0.0.1
+  port: 2333
+lavalink:
+  plugins:
+    - dependency: "dev.lavalink.youtube:youtube-plugin:1.18.2"
+      snapshot: false
+  server:
+    password: "${ROCKSTAR_PRIVATE_AUDIO_PASSWORD}"
+    sources:
+      youtube: false
+      bandcamp: true
+      soundcloud: true
+      twitch: false
+      vimeo: false
+      http: false
+      local: false
+      nico: false
+    youtubePlaylistLoadLimit: 2
+    soundcloudFilterOutPreview: true
+plugins:
+  youtube:
+    enabled: true
+    allowSearch: true
+    allowDirectVideoIds: false
+    allowDirectPlaylistIds: false
+    clients:
+      - MUSIC
+      - ANDROID_VR
+      - WEB
+      - WEBEMBEDDED
+logging:
+  level:
+    root: INFO
+    lavalink.server.io.RequestLoggingFilter: OFF
+  request:
+    enabled: false
