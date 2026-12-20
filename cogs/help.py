@@ -40,6 +40,7 @@ class Help(commands.Cog):
                 "`/unban` - Unban by ID\n"
                 "`/lock` - Lock a channel\n"
                 "`/unlock` - Unlock a channel\n"
+                "`/role` - Toggle a role (partial name)\n"
                 "`/autorole` - Set join role\n"
                 "`/removeautorole` - Remove autorole\n"
                 "`/embed` - Send custom embed\n"
