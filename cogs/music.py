@@ -35,7 +35,7 @@ def queries(query, source):
         return ["scsearch:" + query]
     if source == "youtube":
         return ["ytsearch:" + query]
-    return ["ytsearch:" + query, "scsearch:" + query]
+    return ["scsearch:" + query]
 
 
 def label(track):
@@ -92,7 +92,7 @@ class Music(commands.Cog):
     @app_commands.guild_only()
     @app_commands.checks.cooldown(2, 10.0, key=lambda i: (i.guild_id, i.user.id))
     @app_commands.describe(query="Song name or HTTPS YouTube, SoundCloud, or Bandcamp URL", source="Optional search provider")
-    @app_commands.choices(source=[app_commands.Choice(name="Auto (YouTube then SoundCloud)", value="auto"),
+    @app_commands.choices(source=[app_commands.Choice(name="Auto (SoundCloud)", value="auto"),
                                   app_commands.Choice(name="YouTube", value="youtube"),
                                   app_commands.Choice(name="SoundCloud", value="soundcloud")])
     async def play(self, interaction: discord.Interaction, query: str,
@@ -284,7 +284,7 @@ class Music(commands.Cog):
         channel = self.bot.get_channel(self.channels.get(player.guild.id, 0))
         if channel:
             try:
-                await channel.send("⭐ Rockstar couldn't stream that track. Try a different track or source.",
+                await channel.send("⭐ Rockstar couldn't stream that track. If YouTube requires login, retry /play with SoundCloud.",
                                    allowed_mentions=discord.AllowedMentions.none())
             except discord.HTTPException:
                 pass
