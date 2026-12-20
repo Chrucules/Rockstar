@@ -86,3 +86,40 @@ class ModerationRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(Moderation.role_error(guild, moderator, roles[3]))
         for role in (roles[0], roles[4], roles[5], roles[6]):
             self.assertIsNotNone(Moderation.role_error(guild, moderator, role))
+
+    async def test_hidden_phrase_filter(self):
+        from cogs.moderation import Moderation
+
+        cog = Moderation(SimpleNamespace())
+        for text in ("lily", "LILY!", "Hello Lily.", "at ease", "AT   EASE!", "Please, at ease."):
+            self.assertTrue(cog.blocked_phrase(text), text)
+        for text in ("lilyflower", "breat ease", "at easel", "hello", ""):
+            self.assertFalse(cog.blocked_phrase(text), text)
+
+        guild = SimpleNamespace(id=101)
+        channel = SimpleNamespace(id=102)
+        author = SimpleNamespace(id=103, bot=False)
+        def message(content, **kwargs):
+            return SimpleNamespace(content=content, guild=kwargs.get("guild", guild),
+                channel=channel, author=kwargs.get("author", author), delete=AsyncMock())
+
+        blocked = message("Hey Lily!")
+        await cog.on_message(blocked)
+        blocked.delete.assert_awaited_once()
+        await cog.on_message_delete(blocked)
+        self.assertFalse(cog.deleted_messages)
+
+        normal = message("hello")
+        await cog.on_message(normal)
+        normal.delete.assert_not_awaited()
+        await cog.on_message_delete(normal)
+        self.assertTrue(cog.deleted_messages)
+
+        edited = message("At Ease")
+        await cog.on_message_edit(normal, edited)
+        edited.delete.assert_awaited_once()
+        self.assertFalse(cog.edited_messages)
+
+        for excluded in (message("lily", guild=None), message("lily", author=SimpleNamespace(bot=True))):
+            await cog.on_message(excluded)
+            excluded.delete.assert_not_awaited()

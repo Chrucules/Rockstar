@@ -2,6 +2,7 @@ import discord
 from discord.ext import commands
 import asyncio
 import logging
+import re
 import time
 from collections import OrderedDict
 from datetime import timedelta
@@ -9,6 +10,9 @@ from datetime import timedelta
 from utils.embeds import section_helpers
 create_embed, success, error, info = section_helpers("Security")
 from utils.permissions import can_target
+
+
+_BLOCKED_PHRASES = re.compile(r"\b(?:lily|at\s+ease)\b", re.IGNORECASE)
 
 
 class Moderation(commands.Cog):
@@ -63,9 +67,25 @@ class Moderation(commands.Cog):
             return None
         return entry[1]
 
+    @staticmethod
+    def blocked_phrase(content):
+        return bool(_BLOCKED_PHRASES.search(content or ""))
+
+    async def delete_blocked_message(self, message):
+        try:
+            await message.delete()
+        except discord.NotFound:
+            # Another moderator or listener already deleted it.
+            pass
+        except discord.HTTPException:
+            logging.getLogger(__name__).warning(
+                "Automatic message filter could not delete message %s in guild %s",
+                message.id, message.guild.id
+            )
+
     @commands.Cog.listener()
     async def on_message_delete(self,message):
-        if message.guild is None or message.author.bot:
+        if message.guild is None or message.author.bot or self.blocked_phrase(message.content):
             return
         self.remember(self.deleted_messages,(message.guild.id,message.channel.id),(message.author.id,message.content))
 
@@ -73,11 +93,19 @@ class Moderation(commands.Cog):
     async def on_message_edit(self,before,after):
         if before.guild is None or before.author.bot or before.content==after.content:
             return
+        if self.blocked_phrase(after.content):
+            await self.delete_blocked_message(after)
+            return
+        if self.blocked_phrase(before.content):
+            return
         self.remember(self.edited_messages,(before.guild.id,before.channel.id),(before.content,after.content))
 
     @commands.Cog.listener()
     async def on_message(self,message):
         if message.guild is None or message.author.bot:
+            return
+        if self.blocked_phrase(message.content):
+            await self.delete_blocked_message(message)
             return
         task=self.ragebait_tasks.get((message.guild.id,message.author.id))
         if task and not task.done():
