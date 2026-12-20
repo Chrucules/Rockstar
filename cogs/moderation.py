@@ -135,6 +135,148 @@ class Moderation(commands.Cog):
     # ==========================
 
 
+    @staticmethod
+    def role_error(guild, moderator, role):
+        if role.is_default() or role.managed:
+            return "That role cannot be assigned manually."
+        if not moderator.guild_permissions.manage_roles:
+            return "You need the Manage Roles permission."
+        me = guild.me
+        if me is None or not me.guild_permissions.manage_roles:
+            return "I need the Manage Roles permission."
+        if role >= me.top_role:
+            return "That role is equal to or higher than my highest role."
+        if moderator.id != guild.owner_id and role >= moderator.top_role:
+            return "That role is equal to or higher than your highest role."
+        if (not moderator.guild_permissions.administrator
+                and role.permissions.value & ~moderator.guild_permissions.value):
+            return "You cannot assign a role with permissions you do not have."
+        return None
+
+
+    @staticmethod
+    def resolve_role(guild, query):
+        query = query.strip()
+        if not query:
+            return None, "Enter part of a role name or choose a suggestion."
+        role_id = query[3:-1] if query.startswith("<@&") and query.endswith(">") else query
+        if role_id.isascii() and role_id.isdecimal() and len(role_id) <= 20:
+            found = guild.get_role(int(role_id))
+            if found is not None:
+                return found, None
+        matches = [r for r in guild.roles if query.casefold() in r.name.casefold()]
+        exact = [r for r in matches if r.name.casefold() == query.casefold()]
+        matches = exact or matches
+        if len(matches) == 1:
+            return matches[0], None
+        if not matches:
+            return None, "No role matches that name."
+        return None, "Multiple roles match. Choose the intended role from autocomplete."
+
+
+    @discord.app_commands.command(
+        name="role",
+        description="Give or remove a user's role (search by partial name)"
+    )
+    @discord.app_commands.guild_only()
+    @discord.app_commands.default_permissions(manage_roles=True)
+    @discord.app_commands.describe(user="Member to update", role="Type part of the role name")
+    async def role(
+        self,
+        interaction: discord.Interaction,
+        user: discord.Member,
+        role: str
+    ):
+        guild = interaction.guild
+        moderator = interaction.user
+        if guild is None or not isinstance(moderator, discord.Member):
+            await interaction.response.send_message(embed=error("Server only."), ephemeral=True)
+            return
+        if not moderator.guild_permissions.manage_roles:
+            await interaction.response.send_message(
+                embed=error("You need the Manage Roles permission."), ephemeral=True
+            )
+            return
+        if guild.me is None or not guild.me.guild_permissions.manage_roles:
+            await interaction.response.send_message(
+                embed=error("I need the Manage Roles permission."), ephemeral=True
+            )
+            return
+
+        allowed, msg = can_target(moderator, user)
+        if not allowed:
+            await interaction.response.send_message(embed=error(msg), ephemeral=True)
+            return
+
+        selected_role, msg = self.resolve_role(guild, role)
+        if msg is None:
+            msg = self.role_error(guild, moderator, selected_role)
+        if msg:
+            await interaction.response.send_message(embed=error(msg), ephemeral=True)
+            return
+
+        removing = selected_role in user.roles
+        action = "Removed" if removing else "Added"
+        reason = f"Rockstar /role: {action} by {moderator} ({moderator.id})"
+        try:
+            if removing:
+                await user.remove_roles(selected_role, reason=reason)
+            else:
+                await user.add_roles(selected_role, reason=reason)
+        except discord.Forbidden:
+            await interaction.response.send_message(
+                embed=error("Discord denied the role change. Check permissions and role order."),
+                ephemeral=True
+            )
+            return
+        except discord.HTTPException:
+            await interaction.response.send_message(
+                embed=error("Discord could not update the role. Please try again."),
+                ephemeral=True
+            )
+            return
+
+        logging.getLogger(__name__).info(
+            "/role guild=%s moderator=%s target=%s action=%s role=%s",
+            guild.id, moderator.id, user.id, action, selected_role.id
+        )
+        description = (
+            f"{action} {selected_role.mention} {'from' if removing else 'to'} "
+            f"{user.mention}."
+        )
+        await interaction.response.send_message(
+            embed=create_embed("Role Updated", description),
+            allowed_mentions=discord.AllowedMentions.none()
+        )
+
+
+    @role.autocomplete("role")
+    async def role_autocomplete(self, interaction: discord.Interaction, current: str):
+        guild = interaction.guild
+        moderator = interaction.user
+        if guild is None or not isinstance(moderator, discord.Member):
+            return []
+        query = current.strip().casefold()
+        matches = [
+            role for role in guild.roles
+            if (query in role.name.casefold() or query == str(role.id))
+            and self.role_error(guild, moderator, role) is None
+        ]
+        matches.sort(key=lambda role: (
+            role.name.casefold() != query,
+            not role.name.casefold().startswith(query),
+            role.name.casefold(),
+            role.id
+        ))
+        return [
+            discord.app_commands.Choice(
+                name=f"{role.name[:76]} ({role.id})",
+                value=str(role.id)
+            )
+            for role in matches[:25]
+        ]
+
+
     @discord.app_commands.guild_only()
     @discord.app_commands.command(
         name="purge",

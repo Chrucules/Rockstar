@@ -46,3 +46,43 @@ class ModerationRuntimeTests(unittest.IsolatedAsyncioTestCase):
         await cog.on_member_join(member)
         await cog.on_member_remove(member)
         self.assertEqual(channel.send.await_count,2)
+
+    def test_role_partial_matching_and_permissions(self):
+        from cogs.moderation import Moderation
+
+        class Role:
+            def __init__(self, role_id, name, rank, managed=False, default=False, perms=0):
+                self.id, self.name, self.rank = role_id, name, rank
+                self.managed, self.default = managed, default
+                self.permissions = SimpleNamespace(value=perms)
+
+            def is_default(self):
+                return self.default
+
+            def __ge__(self, other):
+                return self.rank >= other.rank
+
+        roles = [
+            Role(1, "@everyone", 0, default=True),
+            Role(2, "Community Moderator", 2),
+            Role(3, "Chat Moderator", 3),
+            Role(4, "Members", 1),
+            Role(5, "High role", 9),
+            Role(6, "Integration", 1, managed=True),
+            Role(7, "Privileged", 1, perms=16),
+        ]
+        perms = SimpleNamespace(manage_roles=True, administrator=False, value=15)
+        moderator = SimpleNamespace(id=10, top_role=Role(99, "Moderator", 5), guild_permissions=perms)
+        guild = SimpleNamespace(
+            owner_id=20, roles=roles,
+            get_role=lambda rid: next((r for r in roles if r.id == rid), None),
+            me=SimpleNamespace(top_role=Role(98, "Bot", 8), guild_permissions=perms),
+        )
+        self.assertIs(Moderation.resolve_role(guild, "COMM")[0], roles[1])
+        self.assertIs(Moderation.resolve_role(guild, "2")[0], roles[1])
+        self.assertIs(Moderation.resolve_role(guild, "members")[0], roles[3])
+        self.assertIsNone(Moderation.resolve_role(guild, "mod")[0])
+        self.assertIsNone(Moderation.resolve_role(guild, "missing")[0])
+        self.assertIsNone(Moderation.role_error(guild, moderator, roles[3]))
+        for role in (roles[0], roles[4], roles[5], roles[6]):
+            self.assertIsNotNone(Moderation.role_error(guild, moderator, role))
