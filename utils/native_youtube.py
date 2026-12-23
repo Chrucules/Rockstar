@@ -1,4 +1,4 @@
-"""Experimental native YouTube audio using public, authorized media only."""
+"""Native YouTube and SoundCloud audio using public, authorized media only."""
 import asyncio
 import logging
 import random
@@ -15,6 +15,8 @@ LOG=logging.getLogger(__name__)
 YT_HOSTS={"youtube.com","www.youtube.com","m.youtube.com","music.youtube.com","youtu.be"}
 PROBE_URL="https://www.youtube.com/watch?v=YE7VzlLtp-4"
 PROBE_STATE="Not tested"
+SC_PROBE_STATE="Not tested"
+SC_HOSTS={"soundcloud.com","www.soundcloud.com","m.soundcloud.com","on.soundcloud.com","snd.sc"}
 
 class AudioError(Exception):
     pass
@@ -87,15 +89,64 @@ def extract(query):
             raise AudioError("This video is unavailable or private.") from None
         raise AudioError("YouTube extraction failed.") from None
 
-async def resolve(query):
-    return await asyncio.wait_for(asyncio.to_thread(extract,query),35)
+def soundcloud_query(query):
+    query=query.strip()
+    if not query or len(query)>300:
+        raise AudioError("Enter a song name or SoundCloud link.")
+    if "://" in query or query.startswith("//"):
+        parsed=urlsplit(query)
+        if parsed.scheme!="https" or parsed.hostname not in SC_HOSTS or parsed.username or parsed.password or parsed.port not in (None,443):
+            raise AudioError("Only HTTPS SoundCloud links are accepted.")
+        return query
+    if ":" in query.split(" ",1)[0]:
+        raise AudioError("Enter a song name or SoundCloud link.")
+    return "scsearch1:"+query
 
-async def probe():
-    global PROBE_STATE
+def extract_soundcloud(query):
+    ffmpeg=shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise AudioError("FFmpeg is unavailable.")
+    options={"format":"bestaudio[format_id!*=preview][format_id!*=encrypted]",
+             "noplaylist":True,"quiet":True,"logger":Quiet(),"socket_timeout":10,
+             "retries":0,"extractor_retries":0,"ffmpeg_location":ffmpeg,
+             "allowed_extractors":["soundcloud.*"],
+             "extractor_args":{"soundcloud":{"formats":["http_aac","hls_aac","http_opus","hls_opus","http_mp3","hls_mp3"]}}}
     try:
-        _,url=await resolve(PROBE_URL)
-        ffmpeg,_=binaries()
-        proc=await asyncio.create_subprocess_exec(ffmpeg,"-nostdin","-loglevel","error","-rw_timeout","10000000","-i",url,"-t","1","-vn","-f","null","-",stdout=asyncio.subprocess.DEVNULL,stderr=asyncio.subprocess.DEVNULL)
+        with yt_dlp.YoutubeDL(options) as ydl:
+            item=ydl.extract_info(soundcloud_query(query),download=False)
+        if item and "entries" in item:
+            item=next((x for x in item["entries"] if x),None)
+        if not item or item.get("has_drm") or item.get("is_live"):
+            raise AudioError("No unprotected full SoundCloud audio found.")
+        fmt=str(item.get("format_id","")).lower()
+        if any(x in fmt for x in ("preview","encrypted","hls-aes")):
+            raise AudioError("Only a restricted or preview stream was returned.")
+        url=item.get("url","")
+        parsed=urlsplit(url)
+        host=parsed.hostname or ""
+        if parsed.scheme!="https" or parsed.username or parsed.password or parsed.port not in (None,443) or not (host.endswith(".sndcdn.com") or host.endswith(".soundcloud.cloud")):
+            raise AudioError("No supported SoundCloud media stream was returned.")
+        canonical=item.get("webpage_url") or ""
+        if urlsplit(canonical).hostname not in SC_HOSTS:
+            raise AudioError("Unrecognized SoundCloud media source.")
+        return Track(canonical,str(item.get("title") or "SoundCloud track"),str(item.get("uploader") or "Unknown"),int(item.get("duration") or 0)*1000,source="soundcloud"),url
+    except yt_dlp.utils.DownloadError as exc:
+        msg=str(exc).lower()
+        if any(x in msg for x in ("drm","encrypted","premium","login","sign in","403","429")):
+            raise AudioError("SoundCloud restricted access to this track or request.") from None
+        raise AudioError("SoundCloud extraction failed or no public full stream found.") from None
+
+async def resolve(query,provider=None):
+    if provider is None:
+        provider="soundcloud" if urlsplit(query).hostname in SC_HOSTS else "youtube"
+    fn=extract_soundcloud if provider=="soundcloud" else extract
+    return await asyncio.wait_for(asyncio.to_thread(fn,query),35)
+
+async def decode_probe(query,provider):
+    try:
+        _,url=await resolve(query,provider)
+        ffmpeg=shutil.which("ffmpeg")
+        proc=await asyncio.create_subprocess_exec(ffmpeg,"-nostdin","-loglevel","error","-rw_timeout","10000000","-protocol_whitelist","https,tls,tcp,crypto,http","-i",url,"-t","1","-vn","-f","null","-",stdout=asyncio.subprocess.DEVNULL,stderr=asyncio.subprocess.DEVNULL)
         try:
             code=await asyncio.wait_for(proc.wait(),20)
         except asyncio.TimeoutError:
@@ -104,12 +155,23 @@ async def probe():
             raise AudioError("FFmpeg probe timed out.")
         if code:
             raise AudioError("Extraction succeeded but FFmpeg could not read the stream.")
-        PROBE_STATE="Passed: public CC sample extraction and one-second audio decode"
+        return "Passed: sample extraction and one-second audio decode"
     except AudioError as exc:
-        PROBE_STATE=str(exc)
+        return str(exc)
     except Exception as exc:
-        PROBE_STATE="Probe failed ("+type(exc).__name__+")"
-    print("Rockstar native YouTube probe: "+PROBE_STATE,flush=True)
+        return "Probe failed ("+type(exc).__name__+")"
+
+async def probe():
+    global PROBE_STATE,SC_PROBE_STATE
+    async def run(query,provider):
+        global PROBE_STATE,SC_PROBE_STATE
+        result=await decode_probe(query,provider)
+        if provider=="youtube":
+            PROBE_STATE=result
+        else:
+            SC_PROBE_STATE=result
+        print("Rockstar native "+provider+" probe: "+result,flush=True)
+    await asyncio.gather(run(PROBE_URL,"youtube"),run("Kevin MacLeod Monkeys Spinning Monkeys","soundcloud"))
 
 class NativeQueue(list):
     def shuffle(self):
@@ -162,8 +224,10 @@ class NativeSession:
                         self.current=track
                     if self.skip_requested:
                         raise AudioError("Skipped")
-                    ffmpeg,_=binaries()
-                    audio=discord.PCMVolumeTransformer(discord.FFmpegPCMAudio(url,executable=ffmpeg,before_options="-nostdin -rw_timeout 15000000 -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 3",options="-vn",stderr=subprocess.DEVNULL),volume=self.volume/100)
+                    ffmpeg=shutil.which("ffmpeg")
+                    if not ffmpeg:
+                        raise AudioError("FFmpeg is unavailable.")
+                    audio=discord.PCMVolumeTransformer(discord.FFmpegPCMAudio(url,executable=ffmpeg,before_options="-nostdin -protocol_whitelist https,tls,tcp,crypto,http -rw_timeout 15000000 -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 3",options="-vn",stderr=subprocess.DEVNULL),volume=self.volume/100)
                     loop=asyncio.get_running_loop()
                     done=loop.create_future()
                     def after(err):
