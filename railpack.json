@@ -1,15 +1,4 @@
 {
   "$schema": "https://schema.railpack.com",
-  "provider": "python",
-  "packages": {
-    "java": "21",
-    "deno": "2"
-  },
-  "deploy": {
-    "aptPackages": [
-      "...",
-      "ffmpeg",
-      "libopus0"
-    ]
-  }
+  "provider": "python"
 }
