@@ -16,7 +16,7 @@ from utils import native_youtube as native
 LOG = logging.getLogger(__name__)
 QUEUE_LIMIT = 75
 HOSTS = {"youtube.com", "www.youtube.com", "music.youtube.com", "m.youtube.com",
-         "youtu.be", "soundcloud.com", "www.soundcloud.com", "m.soundcloud.com", "on.soundcloud.com"}
+         "youtu.be", "soundcloud.com", "www.soundcloud.com", "m.soundcloud.com", "on.soundcloud.com", "snd.sc"}
 
 
 def queries(query):
@@ -117,18 +117,19 @@ class Music(commands.Cog):
             return
         is_url="://" in query or query.startswith("//")
         is_youtube=is_url and urlsplit(query).hostname in native.YT_HOSTS
+        is_soundcloud=is_url and urlsplit(query).hostname in native.SC_HOSTS
         existing=interaction.guild.voice_client
         active_native=self.native_sessions.get(interaction.guild_id)
         native_connected=bool(active_native and active_native.vc is existing and active_native.connected)
         fallback_notice=""
-        # Native yt-dlp is the first choice for names, just like the tutorial.
+        # Native SoundCloud is first for names; YouTube is an alternative.
         # Keep an active session's engine consistent; explicit links never silently substitute another track.
-        if is_youtube or (not is_url and (existing is None or native_connected)):
+        if is_youtube or is_soundcloud or (not is_url and (existing is None or native_connected)):
             fallback=not is_url and existing is None
             result=await self.play_native(interaction,channel,query,fallback=fallback)
             if result is not False:
                 return
-            fallback_notice="\nYouTube unavailable — using SoundCloud."
+            fallback_notice="\nNative search unavailable — trying legacy audio engine."
 
         if not self.backend.ready:
             self.backend.start()
@@ -153,7 +154,7 @@ class Music(commands.Cog):
                 except Exception as exc:
                     LOG.info("Music search failed (%s)", type(exc).__name__)
             if not results:
-                await self.send(interaction, "No playable results", "Try another song or paste a supported music link. The source may be unavailable.", True)
+                await self.send(interaction, "No playable results", "Both native and legacy searches failed. Try a different track or paste an authorized SoundCloud or Bandcamp link.", True)
                 return
             if self.voice_channel(interaction) != channel:
                 await self.send(interaction, "Music", "Your voice channel changed. Try again.", True)
@@ -206,20 +207,28 @@ class Music(commands.Cog):
             if session and len(session.queue)>=QUEUE_LIMIT:
                 await self.send(interaction,"Music","Queue is full.",True)
                 return
-            try:
-                async with self.native_extract_guard:
-                    track,url=await native.resolve(query)
-            except (native.AudioError,asyncio.TimeoutError) as exc:
+            is_url="://" in query or query.startswith("//")
+            if is_url:
+                providers=["soundcloud"] if urlsplit(query).hostname in native.SC_HOSTS else ["youtube"]
+            else:
+                providers=["soundcloud","youtube"]
+            track=url=None
+            failures=[]
+            for provider in providers:
+                try:
+                    async with self.native_extract_guard:
+                        track,url=await native.resolve(query,provider)
+                    break
+                except (native.AudioError,asyncio.TimeoutError) as exc:
+                    failures.append(provider+": "+(str(exc) or "timed out"))
+                except Exception as exc:
+                    LOG.warning("Native %s extraction failed: %s",provider,type(exc).__name__)
+                    failures.append(provider+": extraction failed")
+            if track is None:
                 if fallback:
-                    LOG.info("Native search unavailable; trying SoundCloud")
+                    LOG.warning("Native playback unavailable: %s","; ".join(failures))
                     return False
-                await self.send(interaction,"YouTube unavailable",str(exc) or "Extraction timed out. Try a SoundCloud link.",True)
-                return
-            except Exception as exc:
-                LOG.warning("Native extraction failed: %s",type(exc).__name__)
-                if fallback:
-                    return False
-                await self.send(interaction,"YouTube unavailable","Extraction failed. Try SoundCloud.",True)
+                await self.send(interaction,"No playable stream","\n".join(failures),True)
                 return
             if self.voice_channel(interaction)!=channel:
                 await self.send(interaction,"Music","Your voice channel changed. Try again.",True)
@@ -237,7 +246,7 @@ class Music(commands.Cog):
                 self.channels[interaction.guild_id]=interaction.channel_id
                 queued=session.enqueue(track,url)
                 await self.send(interaction,"Added to queue" if queued else "Playback requested",
-                                label(track)+"\nSource: YouTube")
+                                label(track)+"\nSource: "+track.source.title())
             except Exception as exc:
                 LOG.warning("Native voice connection failed: %s",type(exc).__name__)
                 await self.send(interaction,"Playback failed","Discord voice connection failed. Try SoundCloud or /music status.",True)
@@ -247,7 +256,7 @@ class Music(commands.Cog):
         state = "Ready (voice playback still needs testing)" if self.backend.ready else ("Disconnected — retry /play" if self.backend.state == "Ready" else self.backend.state)
         if self.backend.ready:
             state += "\nSources: " + ", ".join(self.backend.sources)
-        state += "\nNative YouTube: " + native.PROBE_STATE
+        state += "\nNative YouTube: " + native.PROBE_STATE + "\nNative SoundCloud: " + native.SC_PROBE_STATE
         await self.send(interaction, "Music status", state, True)
 
     @music.command(name="queue", description="Show the current song and upcoming tracks")
