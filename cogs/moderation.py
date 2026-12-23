@@ -28,6 +28,7 @@ class Moderation(commands.Cog):
         self.voice_locks={}
         self.voice_grandfathered={}
         self.voice_sweep_task=None
+        self.jail_guard=asyncio.Lock()
 
     async def cog_load(self):
         economy=self.bot.get_cog("Economy")
@@ -52,6 +53,18 @@ class Moderation(commands.Cog):
             rows=await c.fetch("SELECT guild_id,channel_id,allowed_ids,grandfathered_ids FROM rc_voice_locks")
             self.voice_locks={(row["guild_id"],row["channel_id"]):set(row["allowed_ids"]) for row in rows}
             self.voice_grandfathered={(row["guild_id"],row["channel_id"]):set(row["grandfathered_ids"]) for row in rows}
+            await c.execute("""CREATE TABLE IF NOT EXISTS rc_jail_config (
+                guild_id BIGINT PRIMARY KEY,channel_id BIGINT NOT NULL,role_id BIGINT NOT NULL);
+                CREATE TABLE IF NOT EXISTS rc_jail_members (
+                    guild_id BIGINT NOT NULL,member_id BIGINT NOT NULL,
+                    channel_id BIGINT NOT NULL,role_id BIGINT NOT NULL,
+                    reason TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'active',
+                    PRIMARY KEY(guild_id,member_id));
+                CREATE TABLE IF NOT EXISTS rc_jail_overwrites (
+                    guild_id BIGINT NOT NULL,member_id BIGINT NOT NULL,channel_id BIGINT NOT NULL,
+                    previous_view BOOLEAN,previous_send BOOLEAN,previous_history BOOLEAN,
+                    previous_connect BOOLEAN,
+                    PRIMARY KEY(guild_id,member_id,channel_id))""")
         self.voice_sweep_task=asyncio.create_task(self.voice_sweep_loop())
 
     @commands.Cog.listener()
@@ -162,6 +175,10 @@ class Moderation(commands.Cog):
                 await member.add_roles(role,reason="Rockstar autorole")
         except Exception:
             logging.getLogger(__name__).exception("Autorole assignment failed")
+        try:
+            await self.reapply_jail_on_join(member)
+        except Exception:
+            logging.getLogger(__name__).exception("Jail rejoin enforcement failed")
 
     @discord.app_commands.guild_only()
     @discord.app_commands.command(name="autorole",description="Set the automatic join role")
@@ -1039,6 +1056,243 @@ class Moderation(commands.Cog):
             self.voice_locks.pop(key,None)
             self.voice_grandfathered.pop(key,None)
         await self.voice_reply(interaction,f"{channel.mention} unlocked. The temporary whitelist has been cleared.")
+
+
+    # Jail uses member-specific permissions so other role grants do not override
+    # the restriction. Existing roles and unrelated permission bits are preserved.
+    JAIL_FIELDS=("view_channel","send_messages","read_message_history","connect")
+
+    def jail_pool(self):
+        return self.bot.get_cog("Economy").db.pool
+
+    async def jail_authorized(self, interaction):
+        if interaction.guild is None or interaction.user.id not in (OWNER_ID,interaction.guild.owner_id):
+            await self.voice_reply(interaction,"Only Rockstar or server owners may manage jail.",True)
+            return False
+        owner=self.bot.get_cog("Owner")
+        if owner is not None and await owner.safety_is_enabled(interaction.guild_id):
+            await self.voice_reply(interaction,"Disable emergency safety mode before changing jail state.",True)
+            return False
+        return True
+
+    def jail_channels(self,guild):
+        return [c for c in guild.channels if not isinstance(c,discord.CategoryChannel)]
+
+    async def jail_record(self,guild_id,user_id):
+        async with self.jail_pool().acquire() as c:
+            return await c.fetchrow("SELECT * FROM rc_jail_members WHERE guild_id=$1 AND member_id=$2",guild_id,user_id)
+
+    async def apply_jail_channel(self,member,channel,jail_id):
+        wanted=(True,True,True,None) if channel.id==jail_id else (False,False,None,False)
+        key=(member.guild.id,member.id,channel.id)
+        overwrite=channel.overwrites_for(member)
+        previous=tuple(getattr(overwrite,field) for field in self.JAIL_FIELDS)
+        async with self.jail_pool().acquire() as c:
+            await c.execute("""INSERT INTO rc_jail_overwrites VALUES($1,$2,$3,$4,$5,$6,$7)
+                ON CONFLICT(guild_id,member_id,channel_id) DO NOTHING""",*key,*previous)
+        for field,value in zip(self.JAIL_FIELDS,wanted):
+            if value is not None:
+                setattr(overwrite,field,value)
+        if tuple(getattr(overwrite,field) for field in self.JAIL_FIELDS)!=previous:
+            await channel.set_permissions(member,overwrite=overwrite,reason="Rockstar jail")
+
+    async def restore_jail(self,member,record):
+        guild=member.guild
+        key=(guild.id,member.id)
+        # Mark restoring before Discord edits; a partial release remains retriable.
+        async with self.jail_pool().acquire() as c:
+            await c.execute("UPDATE rc_jail_members SET status='restoring' WHERE guild_id=$1 AND member_id=$2",*key)
+            rows=await c.fetch("SELECT * FROM rc_jail_overwrites WHERE guild_id=$1 AND member_id=$2",*key)
+        failures=0
+        for row in rows:
+            channel=guild.get_channel(row["channel_id"])
+            if channel is not None:
+                try:
+                    overwrite=channel.overwrites_for(member)
+                    fields=self.JAIL_FIELDS
+                    previous=(row["previous_view"],row["previous_send"],row["previous_history"],row["previous_connect"])
+                    changed_fields=(0,1,2) if channel.id==record["channel_id"] else (0,1,3)
+                    for index in changed_fields:
+                        setattr(overwrite,fields[index],previous[index])
+                    await channel.set_permissions(member,overwrite=None if overwrite.is_empty() else overwrite,reason="Rockstar unjail")
+                except discord.HTTPException:
+                    failures+=1
+                    continue
+            async with self.jail_pool().acquire() as c:
+                await c.execute("DELETE FROM rc_jail_overwrites WHERE guild_id=$1 AND member_id=$2 AND channel_id=$3",*key,row["channel_id"])
+        role=guild.get_role(record["role_id"])
+        if role is not None and role in member.roles:
+            try:
+                await member.remove_roles(role,reason="Rockstar unjail")
+            except discord.HTTPException:
+                failures+=1
+        if not failures:
+            async with self.jail_pool().acquire() as c:
+                await c.execute("DELETE FROM rc_jail_members WHERE guild_id=$1 AND member_id=$2",*key)
+        return failures
+
+    @discord.app_commands.guild_only()
+    @discord.app_commands.command(name="jailsetup",description="Configure a dedicated jail channel and role")
+    @discord.app_commands.describe(channel="Optional existing jail text channel; omit to create one")
+    async def jailsetup(self,interaction:discord.Interaction,channel:discord.TextChannel=None):
+        if not await self.jail_authorized(interaction):
+            return
+        await interaction.response.defer(ephemeral=True)
+        guild=interaction.guild
+        me=guild.me
+        if me is None or not (me.guild_permissions.manage_roles and me.guild_permissions.manage_channels):
+            await self.voice_reply(interaction,"I need Manage Roles and Manage Channels permissions.",True)
+            return
+        async with self.jail_guard:
+            async with self.jail_pool().acquire() as c:
+                active=await c.fetchval("SELECT COUNT(*) FROM rc_jail_members WHERE guild_id=$1",guild.id)
+                current=await c.fetchrow("SELECT * FROM rc_jail_config WHERE guild_id=$1",guild.id)
+            if active:
+                await self.voice_reply(interaction,"Release all jailed members before changing setup.",True)
+                return
+            old_channel=guild.get_channel(current["channel_id"]) if current else None
+            old_role=guild.get_role(current["role_id"]) if current else None
+            if channel is None and isinstance(old_channel,discord.TextChannel):
+                channel=old_channel
+            role=old_role if old_role is not None and not old_role.managed and old_role.permissions.value==0 and old_role<me.top_role else None
+            created_role=False
+            created_channel=False
+            try:
+                if role is None:
+                    role=await guild.create_role(name="Rockstar Jail",permissions=discord.Permissions.none(),reason="Rockstar jail setup")
+                    created_role=True
+                if channel is None:
+                    overwrites={guild.default_role:discord.PermissionOverwrite(view_channel=False),
+                                me:discord.PermissionOverwrite(view_channel=True,send_messages=True,read_message_history=True)}
+                    channel=await guild.create_text_channel("jail",overwrites=overwrites,reason="Rockstar jail setup")
+                    created_channel=True
+                perms=channel.permissions_for(me)
+                if not (perms.manage_roles and perms.view_channel and perms.send_messages and perms.read_message_history):
+                    raise ValueError("I need access and Manage Roles in the selected jail channel.")
+                async with self.jail_pool().acquire() as c:
+                    await c.execute("""INSERT INTO rc_jail_config VALUES($1,$2,$3)
+                        ON CONFLICT(guild_id) DO UPDATE SET channel_id=EXCLUDED.channel_id,role_id=EXCLUDED.role_id""",guild.id,channel.id,role.id)
+            except (discord.HTTPException,ValueError):
+                for obj,created in ((channel,created_channel),(role,created_role)):
+                    if created:
+                        try:
+                            await obj.delete(reason="Rockstar jail setup rollback")
+                        except discord.HTTPException:
+                            pass
+                await self.voice_reply(interaction,"Jail setup failed. Check my role, Manage Roles and Manage Channels permissions.",True)
+                return
+        await self.voice_reply(interaction,f"Jail configured: {channel.mention} • Role: {role.mention}. Use /jail to view the list or select a member.")
+
+    @discord.app_commands.guild_only()
+    @discord.app_commands.command(name="jail",description="Jail a member, or view the jail list without selecting a member")
+    @discord.app_commands.describe(user="Member to jail (omit to list prisoners)",reason="Reason for jailing")
+    async def jail(self,interaction:discord.Interaction,user:discord.Member=None,reason:str="No reason provided"):
+        if not await self.jail_authorized(interaction):
+            return
+        await interaction.response.defer(ephemeral=True)
+        guild=interaction.guild
+        async with self.jail_guard:
+            if user is None:
+                async with self.jail_pool().acquire() as c:
+                    rows=await c.fetch("SELECT member_id,reason,status FROM rc_jail_members WHERE guild_id=$1 ORDER BY member_id LIMIT 25",guild.id)
+                    count=await c.fetchval("SELECT COUNT(*) FROM rc_jail_members WHERE guild_id=$1",guild.id)
+                lines=[f"<@{r['member_id']}> — {r['status']}: {r['reason'][:90]}" for r in rows]
+                await self.voice_reply(interaction,f"{count} jailed member(s)."+("\n"+"\n".join(lines) if lines else "")+("\nShowing first 25." if count>25 else ""))
+                return
+            me=guild.me
+            if me is None or not me.guild_permissions.manage_roles:
+                await self.voice_reply(interaction,"I need Manage Roles permission.",True)
+                return
+            if (user.id in (OWNER_ID,guild.owner_id,interaction.user.id,me.id) or user.bot or user.guild_permissions.administrator
+                or user.top_role>=me.top_role or (interaction.user.id!=guild.owner_id and user.top_role>=interaction.user.top_role)):
+                await self.voice_reply(interaction,"I cannot jail owners, bots, administrators, yourself, or members above the permitted role hierarchy.",True)
+                return
+            if await self.jail_record(guild.id,user.id):
+                await self.voice_reply(interaction,"This member already has a jail record. Use /unjail to release or recover it.",True)
+                return
+            async with self.jail_pool().acquire() as c:
+                config=await c.fetchrow("SELECT * FROM rc_jail_config WHERE guild_id=$1",guild.id)
+            if config is None:
+                await self.voice_reply(interaction,"Run /jailsetup first.",True)
+                return
+            channel=guild.get_channel(config["channel_id"])
+            role=guild.get_role(config["role_id"])
+            if (not isinstance(channel,discord.TextChannel) or role is None or role.managed or role.permissions.value or role>=me.top_role
+                or role in user.roles):
+                await self.voice_reply(interaction,"The jail setup is missing, unsafe, or the member already has the jail role. Check /jailsetup.",True)
+                return
+            channels=self.jail_channels(guild)
+            if any(not ch.permissions_for(me).manage_roles for ch in channels):
+                await self.voice_reply(interaction,"I need Manage Roles in every server channel to enforce jail safely.",True)
+                return
+            if user.voice and user.voice.channel and not user.voice.channel.permissions_for(me).move_members:
+                await self.voice_reply(interaction,"I need Move Members in the member's current voice channel.",True)
+                return
+            reason=reason.strip()[:300] or "No reason provided"
+            async with self.jail_pool().acquire() as c:
+                await c.execute("INSERT INTO rc_jail_members(guild_id,member_id,channel_id,role_id,reason) VALUES($1,$2,$3,$4,$5)",
+                    guild.id,user.id,channel.id,role.id,reason)
+            record=await self.jail_record(guild.id,user.id)
+            try:
+                await user.add_roles(role,reason="Rockstar jail")
+                for ch in channels:
+                    await self.apply_jail_channel(user,ch,channel.id)
+                if user.voice and user.voice.channel:
+                    await user.move_to(None,reason="Rockstar jail")
+            except Exception as exc:
+                logging.getLogger(__name__).warning("Jail failed: %s",type(exc).__name__)
+                failures=await self.restore_jail(user,record)
+                await self.voice_reply(interaction,"Jail failed; "+("restoration is incomplete. Retry /unjail." if failures else "the previous access was restored."),True)
+                return
+        await self.voice_reply(interaction,f"{user.mention} was jailed in {channel.mention}. Reason: {reason}. Use /unjail to release.")
+
+    @discord.app_commands.guild_only()
+    @discord.app_commands.command(name="unjail",description="Release a jailed member and restore previous access")
+    async def unjail(self,interaction:discord.Interaction,user:discord.Member):
+        if not await self.jail_authorized(interaction):
+            return
+        await interaction.response.defer(ephemeral=True)
+        async with self.jail_guard:
+            record=await self.jail_record(interaction.guild_id,user.id)
+            if record is None:
+                await self.voice_reply(interaction,"This member is not jailed.",True)
+                return
+            failures=await self.restore_jail(user,record)
+        await self.voice_reply(interaction,
+            "Release incomplete. The remaining backup was retained; check my permissions and retry /unjail." if failures
+            else f"{user.mention} was released and their previous access restored.",bool(failures))
+
+    @commands.Cog.listener()
+    async def on_guild_channel_create(self,channel):
+        if isinstance(channel,discord.CategoryChannel):
+            return
+        async with self.jail_guard:
+            async with self.jail_pool().acquire() as c:
+                rows=await c.fetch("SELECT * FROM rc_jail_members WHERE guild_id=$1 AND status='active'",channel.guild.id)
+            for row in rows:
+                member=channel.guild.get_member(row["member_id"])
+                if member is not None and not member.guild_permissions.administrator:
+                    try:
+                        await self.apply_jail_channel(member,channel,row["channel_id"])
+                    except discord.HTTPException:
+                        logging.getLogger(__name__).warning("Could not enforce jail in newly created channel %s",channel.id)
+
+    async def reapply_jail_on_join(self,member):
+        async with self.jail_guard:
+            record=await self.jail_record(member.guild.id,member.id)
+            if record is None:
+                return
+            if record["status"]=="restoring":
+                await self.restore_jail(member,record)
+                return
+            if member.guild_permissions.administrator:
+                logging.getLogger(__name__).warning("Cannot enforce jail for returning administrator %s",member.id)
+                return
+            role=member.guild.get_role(record["role_id"])
+            if role is not None and role not in member.roles:
+                await member.add_roles(role,reason="Rockstar jail rejoin")
+            for channel in self.jail_channels(member.guild):
+                await self.apply_jail_channel(member,channel,record["channel_id"])
 
 
 async def setup(bot):
