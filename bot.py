@@ -80,8 +80,6 @@ class Rockstar(commands.Bot):
         else:
             synced = await self.tree.sync()
             print(f"Synced {len(synced)} commands globally")
-        if {"play", "music"} <= {command.name for command in synced}:
-            print("Discord command sync: experimental music commands registered", flush=True)
 
 
 bot = Rockstar()
