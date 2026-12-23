@@ -26,6 +26,8 @@ class Moderation(commands.Cog):
         self.channel_lock=asyncio.Lock()
         self.voice_lock_guard=asyncio.Lock()
         self.voice_locks={}
+        self.voice_grandfathered={}
+        self.voice_sweep_task=None
 
     async def cog_load(self):
         economy=self.bot.get_cog("Economy")
@@ -42,10 +44,15 @@ class Moderation(commands.Cog):
                     guild_id BIGINT NOT NULL,
                     channel_id BIGINT NOT NULL,
                     allowed_ids BIGINT[] NOT NULL,
+                    grandfathered_ids BIGINT[] NOT NULL DEFAULT ARRAY[]::BIGINT[],
                     PRIMARY KEY(guild_id,channel_id)
-                )""")
-            rows=await c.fetch("SELECT guild_id,channel_id,allowed_ids FROM rc_voice_locks")
+                );
+                ALTER TABLE rc_voice_locks ADD COLUMN IF NOT EXISTS
+                    grandfathered_ids BIGINT[] NOT NULL DEFAULT ARRAY[]::BIGINT[]""")
+            rows=await c.fetch("SELECT guild_id,channel_id,allowed_ids,grandfathered_ids FROM rc_voice_locks")
             self.voice_locks={(row["guild_id"],row["channel_id"]):set(row["allowed_ids"]) for row in rows}
+            self.voice_grandfathered={(row["guild_id"],row["channel_id"]):set(row["grandfathered_ids"]) for row in rows}
+        self.voice_sweep_task=asyncio.create_task(self.voice_sweep_loop())
 
     @commands.Cog.listener()
     async def on_guild_channel_delete(self,channel):
@@ -60,8 +67,11 @@ class Moderation(commands.Cog):
                 async with self.bot.get_cog("Economy").db.pool.acquire() as c:
                     await c.execute("DELETE FROM rc_voice_locks WHERE guild_id=$1 AND channel_id=$2",*key)
                 self.voice_locks.pop(key,None)
+                self.voice_grandfathered.pop(key,None)
 
     def cog_unload(self):
+        if self.voice_sweep_task is not None:
+            self.voice_sweep_task.cancel()
         for task in self.ragebait_tasks.values():
             task.cancel()
         self.ragebait_tasks.clear()
@@ -855,6 +865,7 @@ class Moderation(commands.Cog):
             return True
         try:
             await member.move_to(None,reason="Rockstar voice channel lock")
+            logging.getLogger(__name__).info("VC lock disconnected guild=%s channel=%s member=%s",member.guild.id,channel.id,member.id)
             return True
         except discord.HTTPException as exc:
             logging.getLogger(__name__).warning(
@@ -862,34 +873,75 @@ class Moderation(commands.Cog):
                 member.guild.id,channel.id,member.id,type(exc).__name__)
             return False
 
-    async def save_voice_lock(self, key, allowed):
+    async def save_voice_lock(self, key, allowed, grandfathered=None):
+        if grandfathered is None:
+            grandfathered=self.voice_grandfathered.get(key,set())
         async with self.bot.get_cog("Economy").db.pool.acquire() as c:
-            await c.execute("""INSERT INTO rc_voice_locks(guild_id,channel_id,allowed_ids)
-                VALUES($1,$2,$3) ON CONFLICT(guild_id,channel_id)
-                DO UPDATE SET allowed_ids=EXCLUDED.allowed_ids""",*key,sorted(allowed))
-        self.voice_locks[key]=allowed
+            await c.execute("""INSERT INTO rc_voice_locks(guild_id,channel_id,allowed_ids,grandfathered_ids)
+                VALUES($1,$2,$3,$4) ON CONFLICT(guild_id,channel_id)
+                DO UPDATE SET allowed_ids=EXCLUDED.allowed_ids,
+                    grandfathered_ids=EXCLUDED.grandfathered_ids""",*key,sorted(allowed),sorted(grandfathered))
+        self.voice_locks[key]=set(allowed)
+        self.voice_grandfathered[key]=set(grandfathered)
+
+    def effective_voice_allowlist(self,key):
+        return self.voice_locks[key] | self.voice_grandfathered.get(key,set())
 
     @commands.Cog.listener()
     async def on_voice_state_update(self, member, before, after):
-        channel=after.channel
-        if channel is None or before.channel == channel:
+        if before.channel == after.channel:
             return
-        key=(member.guild.id,channel.id)
         async with self.voice_lock_guard:
-            allowed=self.voice_locks.get(key)
-            if allowed is not None:
-                await self.disconnect_unlisted(member,channel,allowed)
+            if before.channel is not None:
+                previous_key=(member.guild.id,before.channel.id)
+                staying=self.voice_grandfathered.get(previous_key,set())
+                if member.id in staying:
+                    remaining=staying-{member.id}
+                    # Revoke in memory immediately, including if persistence fails.
+                    self.voice_grandfathered[previous_key]=remaining
+                    try:
+                        await self.save_voice_lock(previous_key,self.voice_locks[previous_key],remaining)
+                    except Exception:
+                        logging.getLogger(__name__).exception("Failed to persist VC departure")
+            channel=after.channel
+            if channel is not None:
+                key=(member.guild.id,channel.id)
+                if key in self.voice_locks:
+                    await self.disconnect_unlisted(member,channel,self.effective_voice_allowlist(key))
 
-    @commands.Cog.listener()
-    async def on_ready(self):
-        # Recheck users who may have joined while the bot was offline.
-        async with self.voice_lock_guard:
-            for (guild_id,channel_id),allowed in list(self.voice_locks.items()):
-                guild=self.bot.get_guild(guild_id)
-                channel=guild.get_channel(channel_id) if guild else None
-                if isinstance(channel,discord.VoiceChannel):
-                    for member in list(channel.members):
-                        await self.disconnect_unlisted(member,channel,allowed)
+    async def sweep_voice_locks(self):
+        for key in list(self.voice_locks):
+            async with self.voice_lock_guard:
+                if key not in self.voice_locks:
+                    continue
+                guild=self.bot.get_guild(key[0])
+                if guild is None or guild.unavailable:
+                    continue
+                channel=guild.get_channel(key[1])
+                if not isinstance(channel,discord.VoiceChannel):
+                    continue
+                occupants=list(channel.members)
+                staying=self.voice_grandfathered.get(key,set())
+                remaining=staying & {member.id for member in occupants}
+                if remaining != staying:
+                    self.voice_grandfathered[key]=remaining
+                    try:
+                        await self.save_voice_lock(key,self.voice_locks[key],remaining)
+                    except Exception:
+                        logging.getLogger(__name__).exception("Failed to persist VC reconciliation")
+                allowed=self.effective_voice_allowlist(key)
+                for member in occupants:
+                    await self.disconnect_unlisted(member,channel,allowed)
+
+    async def voice_sweep_loop(self):
+        await self.bot.wait_until_ready()
+        while not self.bot.is_closed():
+            try:
+                if self.bot.is_ready():
+                    await self.sweep_voice_locks()
+            except Exception:
+                logging.getLogger(__name__).exception("Voice-lock reconciliation failed")
+            await asyncio.sleep(5)
 
     @discord.app_commands.guild_only()
     @discord.app_commands.command(name="vclock",description="Lock your current voice channel to its existing occupants")
@@ -911,13 +963,14 @@ class Moderation(commands.Cog):
             if voice is None or voice.channel != channel:
                 await self.voice_reply(interaction,"Stay in the voice channel while locking it.",True)
                 return
-            allowed={member.id for member in channel.members}
-            await self.save_voice_lock(key,allowed)
+            staying={member.id for member in channel.members}
+            await self.save_voice_lock(key,set(),staying)
+            allowed=self.effective_voice_allowlist(key)
             failures=0
             for member in list(channel.members):
                 if not await self.disconnect_unlisted(member,channel,allowed):
                     failures+=1
-        message=f"{channel.mention} locked. {len(allowed)} existing occupants may rejoin. New unlisted joins will be disconnected."
+        message=f"{channel.mention} locked. {len(staying)} existing occupants may stay until they leave. Only explicitly whitelisted users may rejoin. New unlisted joins will be disconnected."
         if failures:
             message+=f" Discord refused {failures} disconnect(s); check bot permissions."
         await self.voice_reply(interaction,message)
@@ -959,8 +1012,9 @@ class Moderation(commands.Cog):
                 await self.voice_reply(interaction,"That voice channel is not locked.",True)
                 return
             updated=allowed-{user.id}
-            await self.save_voice_lock(key,updated)
-            disconnected=await self.disconnect_unlisted(user,channel,updated)
+            remaining=self.voice_grandfathered.get(key,set())-{user.id}
+            await self.save_voice_lock(key,updated,remaining)
+            disconnected=await self.disconnect_unlisted(user,channel,updated | remaining)
         message=f"{user.mention} is no longer allowed in {channel.mention}."
         if not disconnected:
             await self.voice_reply(interaction,message+" Discord denied the immediate disconnect; check my Move Members permission.",True)
@@ -983,6 +1037,7 @@ class Moderation(commands.Cog):
             async with self.bot.get_cog("Economy").db.pool.acquire() as c:
                 await c.execute("DELETE FROM rc_voice_locks WHERE guild_id=$1 AND channel_id=$2",*key)
             self.voice_locks.pop(key,None)
+            self.voice_grandfathered.pop(key,None)
         await self.voice_reply(interaction,f"{channel.mention} unlocked. The temporary whitelist has been cleared.")
 
 
