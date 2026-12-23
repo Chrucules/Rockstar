@@ -19,7 +19,7 @@ HOSTS = {"youtube.com", "www.youtube.com", "music.youtube.com", "m.youtube.com",
          "youtu.be", "soundcloud.com", "www.soundcloud.com", "m.soundcloud.com", "on.soundcloud.com"}
 
 
-def queries(query, source):
+def queries(query):
     query = query.strip()
     if not query or len(query) > 300:
         raise ValueError("Enter a song name or a supported music URL (max 300 characters).")
@@ -32,10 +32,6 @@ def queries(query, source):
         return [query]
     if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", query):
         raise ValueError("Enter a plain song name or a supported HTTPS music URL.")
-    if source == "soundcloud":
-        return ["scsearch:" + query]
-    if source == "youtube":
-        return ["ytsearch:" + query]
     return ["scsearch:" + query]
 
 
@@ -103,22 +99,15 @@ class Music(commands.Cog):
     @app_commands.command(name="play", description="Play or queue music by name or supported URL")
     @app_commands.guild_only()
     @app_commands.checks.cooldown(2, 10.0, key=lambda i: (i.guild_id, i.user.id))
-    @app_commands.describe(query="Song name or HTTPS YouTube, SoundCloud, or Bandcamp URL", source="Optional search provider")
-    @app_commands.choices(source=[app_commands.Choice(name="Auto (SoundCloud)", value="auto"),
-                                  app_commands.Choice(name="YouTube (native experimental)", value="youtube"),
-                                  app_commands.Choice(name="SoundCloud", value="soundcloud")])
-    async def play(self, interaction: discord.Interaction, query: str,
-                   source: str = "auto"):
-        # Validate the selected provider again before searching.
-        if source not in ("auto", "youtube", "soundcloud"):
-            await self.send(interaction, "Music", "Unknown search provider.", True)
-            return
+    @app_commands.describe(song="Song name or music link")
+    async def play(self, interaction: discord.Interaction, song: str):
+        query=song.strip()
         channel = self.voice_channel(interaction)
         if not isinstance(channel, discord.VoiceChannel):
             await self.send(interaction, "Music", "Join a regular voice channel first.", True)
             return
         try:
-            identifiers = queries(query, source)
+            identifiers = queries(query)
         except (ValueError, UnicodeError):
             await self.send(interaction, "Invalid request", "Enter a song title or HTTPS YouTube, SoundCloud, or Bandcamp URL (max 300 characters).", True)
             return
@@ -126,19 +115,27 @@ class Music(commands.Cog):
         if not permissions.connect or not permissions.speak:
             await self.send(interaction, "Music", "Rockstar needs Connect and Speak permissions in that channel.", True)
             return
-        is_url= "://" in query or query.startswith("//")
-        try:
-            is_youtube=(urlsplit(query).hostname in native.YT_HOSTS) if is_url else source=="youtube"
-        except ValueError:
-            is_youtube=False
-        if is_youtube:
-            await self.play_native(interaction,channel,query)
-            return
+        is_url="://" in query or query.startswith("//")
+        is_youtube=is_url and urlsplit(query).hostname in native.YT_HOSTS
+        existing=interaction.guild.voice_client
+        active_native=self.native_sessions.get(interaction.guild_id)
+        native_connected=bool(active_native and active_native.vc is existing and active_native.connected)
+        fallback_notice=""
+        # Native yt-dlp is the first choice for names, just like the tutorial.
+        # Keep an active session's engine consistent; explicit links never silently substitute another track.
+        if is_youtube or (not is_url and (existing is None or native_connected)):
+            fallback=not is_url and existing is None
+            result=await self.play_native(interaction,channel,query,fallback=fallback)
+            if result is not False:
+                return
+            fallback_notice="\nYouTube unavailable — using SoundCloud."
+
         if not self.backend.ready:
             self.backend.start()
             await self.send(interaction, "Music backend", "The audio engine is starting or unavailable. Try /music status, then retry /play.", True)
             return
-        await interaction.response.defer(thinking=True)
+        if not interaction.response.is_done():
+            await interaction.response.defer(thinking=True)
         async with self.lock(interaction.guild_id):
             if self.voice_channel(interaction) != channel:
                 await self.send(interaction, "Music", "Your voice channel changed. Try again.", True)
@@ -156,7 +153,7 @@ class Music(commands.Cog):
                 except Exception as exc:
                     LOG.info("Music search failed (%s)", type(exc).__name__)
             if not results:
-                await self.send(interaction, "No playable results", "Try a different song or choose SoundCloud. The source may be unavailable.", True)
+                await self.send(interaction, "No playable results", "Try another song or paste a supported music link. The source may be unavailable.", True)
                 return
             if self.voice_channel(interaction) != channel:
                 await self.send(interaction, "Music", "Your voice channel changed. Try again.", True)
@@ -182,7 +179,7 @@ class Music(commands.Cog):
                     first, *waiting = tracks
                     player.queue.put(waiting)
                     await player.play(first, volume=50 if new_player else player.volume)
-                    await self.send(interaction, "Playback requested", f"{label(first)}\nSource: {first.source} • {len(waiting)} more queued.\nListen in voice to confirm the stream starts.")
+                    await self.send(interaction, "Playback requested", f"{label(first)}\nSource: {first.source} • {len(waiting)} more queued.{fallback_notice}")
                 else:
                     player.queue.put(tracks)
                     await self.send(interaction, "Added to queue", f"{len(tracks)} track(s). Next added: {label(tracks[0])}")
@@ -193,9 +190,9 @@ class Music(commands.Cog):
                         await player.disconnect()
                     except Exception:
                         pass
-                await self.send(interaction, "Playback failed", "The voice connection or audio source failed. Try SoundCloud or check /music status.", True)
+                await self.send(interaction, "Playback failed", "The voice connection or audio source failed. Try a SoundCloud link or check /music status.", True)
 
-    async def play_native(self,interaction,channel,query):
+    async def play_native(self,interaction,channel,query,fallback=False):
         await interaction.response.defer(thinking=True)
         async with self.lock(interaction.guild_id):
             if self.voice_channel(interaction)!=channel:
@@ -213,10 +210,15 @@ class Music(commands.Cog):
                 async with self.native_extract_guard:
                     track,url=await native.resolve(query)
             except (native.AudioError,asyncio.TimeoutError) as exc:
-                await self.send(interaction,"YouTube unavailable",str(exc) or "Extraction timed out. Try SoundCloud.",True)
+                if fallback:
+                    LOG.info("Native search unavailable; trying SoundCloud")
+                    return False
+                await self.send(interaction,"YouTube unavailable",str(exc) or "Extraction timed out. Try a SoundCloud link.",True)
                 return
             except Exception as exc:
                 LOG.warning("Native extraction failed: %s",type(exc).__name__)
+                if fallback:
+                    return False
                 await self.send(interaction,"YouTube unavailable","Extraction failed. Try SoundCloud.",True)
                 return
             if self.voice_channel(interaction)!=channel:
@@ -235,7 +237,7 @@ class Music(commands.Cog):
                 self.channels[interaction.guild_id]=interaction.channel_id
                 queued=session.enqueue(track,url)
                 await self.send(interaction,"Added to queue" if queued else "Playback requested",
-                                label(track)+"\nSource: native YouTube • Experimental. Listen in voice to confirm audio.")
+                                label(track)+"\nSource: YouTube")
             except Exception as exc:
                 LOG.warning("Native voice connection failed: %s",type(exc).__name__)
                 await self.send(interaction,"Playback failed","Discord voice connection failed. Try SoundCloud or /music status.",True)
@@ -356,7 +358,7 @@ class Music(commands.Cog):
         channel = self.bot.get_channel(self.channels.get(player.guild.id, 0))
         if channel:
             try:
-                await channel.send("⭐ Rockstar couldn't stream that track. If YouTube requires login, retry /play with SoundCloud.",
+                await channel.send("⭐ Rockstar couldn't stream that track. If YouTube requires login, paste a SoundCloud link into /play.",
                                    allowed_mentions=discord.AllowedMentions.none())
             except discord.HTTPException:
                 pass
