@@ -55,7 +55,8 @@ def binaries():
 
 def extract(query):
     ffmpeg,deno=binaries()
-    options={"format":"bestaudio[protocol=https]/best[protocol=https]",
+    options={"format":"bestaudio[abr<=96][protocol=https]/bestaudio[protocol=https]",
+             "youtube_include_dash_manifest":False,"youtube_include_hls_manifest":False,
              "noplaylist":True,"quiet":True,"logger":Quiet(),
              "socket_timeout":10,"retries":0,"extractor_retries":0,
              "ffmpeg_location":ffmpeg,"js_runtimes":{"deno":{"path":deno}},
