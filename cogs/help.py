@@ -10,7 +10,6 @@ CATEGORIES = (
     ("Casino", ("Casino","Blackjack","Mines","Poker","Jackpot","RPSDuel","CoinflipDuel","CasinoControls"),"🎲"),
     ("Assets", ("Businesses","Stocks","Shop","Cosmetics"),"💎"),
     ("Entertainment", ("Entertainment","FunGames"),"🎮"),
-    ("Music", ("Music",),"🎵"),
     ("Giveaways", ("Giveaways",),"🎉"),
     ("Owner", ("Owner","Eval","EconomyAdmin"),"👑"),
 )
