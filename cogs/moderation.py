@@ -10,6 +10,7 @@ from datetime import timedelta
 from utils.embeds import section_helpers
 create_embed, success, error, info = section_helpers("Security")
 from utils.permissions import can_target
+from config import OWNER_ID
 
 
 _BLOCKED_PHRASES = re.compile(r"\b(?:lily|at\s+ease)\b", re.IGNORECASE)
@@ -23,6 +24,8 @@ class Moderation(commands.Cog):
         self.deleted_messages=OrderedDict()
         self.edited_messages=OrderedDict()
         self.channel_lock=asyncio.Lock()
+        self.voice_lock_guard=asyncio.Lock()
+        self.voice_locks={}
 
     async def cog_load(self):
         economy=self.bot.get_cog("Economy")
@@ -34,7 +37,15 @@ class Moderation(commands.Cog):
                     previous_send BOOLEAN,active BOOLEAN NOT NULL DEFAULT TRUE,
                     PRIMARY KEY(guild_id,channel_id)
                 );
-                ALTER TABLE rc_channel_locks ADD COLUMN IF NOT EXISTS active BOOLEAN NOT NULL DEFAULT TRUE""")
+                ALTER TABLE rc_channel_locks ADD COLUMN IF NOT EXISTS active BOOLEAN NOT NULL DEFAULT TRUE;
+                CREATE TABLE IF NOT EXISTS rc_voice_locks (
+                    guild_id BIGINT NOT NULL,
+                    channel_id BIGINT NOT NULL,
+                    allowed_ids BIGINT[] NOT NULL,
+                    PRIMARY KEY(guild_id,channel_id)
+                )""")
+            rows=await c.fetch("SELECT guild_id,channel_id,allowed_ids FROM rc_voice_locks")
+            self.voice_locks={(row["guild_id"],row["channel_id"]):set(row["allowed_ids"]) for row in rows}
 
     @commands.Cog.listener()
     async def on_guild_channel_delete(self,channel):
@@ -42,6 +53,13 @@ class Moderation(commands.Cog):
         if economy is not None and economy.db.pool is not None:
             async with economy.db.pool.acquire() as c:
                 await c.execute("DELETE FROM rc_channel_locks WHERE guild_id=$1 AND channel_id=$2",channel.guild.id,channel.id)
+
+        key=(channel.guild.id,channel.id)
+        async with self.voice_lock_guard:
+            if key in self.voice_locks:
+                async with self.bot.get_cog("Economy").db.pool.acquire() as c:
+                    await c.execute("DELETE FROM rc_voice_locks WHERE guild_id=$1 AND channel_id=$2",*key)
+                self.voice_locks.pop(key,None)
 
     def cog_unload(self):
         for task in self.ragebait_tasks.values():
@@ -795,6 +813,177 @@ class Moderation(commands.Cog):
             ),allowed_mentions=discord.AllowedMentions.none()
         )
 
+
+
+    # Voice locks are enforced by disconnecting unauthorized joins rather than
+    # changing Connect overwrites, which administrators can bypass.
+    async def voice_reply(self, interaction, message, failed=False):
+        embed=error(message) if failed else success(message)
+        if interaction.response.is_done():
+            await interaction.followup.send(embed=embed,ephemeral=True,allowed_mentions=discord.AllowedMentions.none())
+        else:
+            await interaction.response.send_message(embed=embed,ephemeral=True,allowed_mentions=discord.AllowedMentions.none())
+
+    async def voice_channel(self, interaction, channel=None):
+        if interaction.user.id != OWNER_ID:
+            await self.voice_reply(interaction,"Only the Rockstar owner can manage voice locks.",True)
+            return None
+        if interaction.guild is None:
+            await self.voice_reply(interaction,"Use this command in a server.",True)
+            return None
+        if channel is None:
+            voice=getattr(interaction.user,"voice",None)
+            channel=voice.channel if voice else None
+        if not isinstance(channel,discord.VoiceChannel) or channel.guild.id != interaction.guild_id:
+            await self.voice_reply(interaction,"Join a voice channel or select one in this server.",True)
+            return None
+        return channel
+
+    def voice_exempt(self, member):
+        # Retain Rockstar and server-owner immunity. Administrator alone
+        # does not grant an exemption.
+        return member.id in (OWNER_ID,member.guild.owner_id,self.bot.user.id)
+
+    def voice_allowed(self, member, allowed):
+        return member.id in allowed or self.voice_exempt(member)
+
+    async def disconnect_unlisted(self, member, channel, allowed):
+        if self.voice_allowed(member,allowed):
+            return True
+        voice=member.voice
+        if voice is None or voice.channel is None or voice.channel.id != channel.id:
+            return True
+        try:
+            await member.move_to(None,reason="Rockstar voice channel lock")
+            return True
+        except discord.HTTPException as exc:
+            logging.getLogger(__name__).warning(
+                "VC lock disconnect failed guild=%s channel=%s member=%s error=%s",
+                member.guild.id,channel.id,member.id,type(exc).__name__)
+            return False
+
+    async def save_voice_lock(self, key, allowed):
+        async with self.bot.get_cog("Economy").db.pool.acquire() as c:
+            await c.execute("""INSERT INTO rc_voice_locks(guild_id,channel_id,allowed_ids)
+                VALUES($1,$2,$3) ON CONFLICT(guild_id,channel_id)
+                DO UPDATE SET allowed_ids=EXCLUDED.allowed_ids""",*key,sorted(allowed))
+        self.voice_locks[key]=allowed
+
+    @commands.Cog.listener()
+    async def on_voice_state_update(self, member, before, after):
+        channel=after.channel
+        if channel is None or before.channel == channel:
+            return
+        key=(member.guild.id,channel.id)
+        async with self.voice_lock_guard:
+            allowed=self.voice_locks.get(key)
+            if allowed is not None:
+                await self.disconnect_unlisted(member,channel,allowed)
+
+    @commands.Cog.listener()
+    async def on_ready(self):
+        # Recheck users who may have joined while the bot was offline.
+        async with self.voice_lock_guard:
+            for (guild_id,channel_id),allowed in list(self.voice_locks.items()):
+                guild=self.bot.get_guild(guild_id)
+                channel=guild.get_channel(channel_id) if guild else None
+                if isinstance(channel,discord.VoiceChannel):
+                    for member in list(channel.members):
+                        await self.disconnect_unlisted(member,channel,allowed)
+
+    @discord.app_commands.guild_only()
+    @discord.app_commands.command(name="vclock",description="Lock your current voice channel to its existing occupants")
+    async def vclock(self, interaction: discord.Interaction):
+        channel=await self.voice_channel(interaction)
+        if channel is None:
+            return
+        me=interaction.guild.me
+        if me is None or not channel.permissions_for(me).move_members:
+            await self.voice_reply(interaction,"I need Move Members in that voice channel.",True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        key=(interaction.guild_id,channel.id)
+        async with self.voice_lock_guard:
+            if key in self.voice_locks:
+                await self.voice_reply(interaction,"This voice channel is already locked.",True)
+                return
+            voice=interaction.user.voice
+            if voice is None or voice.channel != channel:
+                await self.voice_reply(interaction,"Stay in the voice channel while locking it.",True)
+                return
+            allowed={member.id for member in channel.members}
+            await self.save_voice_lock(key,allowed)
+            failures=0
+            for member in list(channel.members):
+                if not await self.disconnect_unlisted(member,channel,allowed):
+                    failures+=1
+        message=f"{channel.mention} locked. {len(allowed)} existing occupants may rejoin. New unlisted joins will be disconnected."
+        if failures:
+            message+=f" Discord refused {failures} disconnect(s); check bot permissions."
+        await self.voice_reply(interaction,message)
+
+    @discord.app_commands.guild_only()
+    @discord.app_commands.command(name="vcwhitelist",description="Allow a member into a locked voice channel")
+    @discord.app_commands.describe(user="Member to allow",channel="Locked voice channel (defaults to your current VC)")
+    async def vcwhitelist(self, interaction: discord.Interaction, user: discord.Member,
+                          channel: discord.VoiceChannel=None):
+        channel=await self.voice_channel(interaction,channel)
+        if channel is None:
+            return
+        await interaction.response.defer(ephemeral=True)
+        key=(interaction.guild_id,channel.id)
+        async with self.voice_lock_guard:
+            allowed=self.voice_locks.get(key)
+            if allowed is None:
+                await self.voice_reply(interaction,"That voice channel is not locked.",True)
+                return
+            await self.save_voice_lock(key,allowed | {user.id})
+        await self.voice_reply(interaction,f"{user.mention} is now whitelisted for {channel.mention}. Normal Discord channel permissions still apply.")
+
+    @discord.app_commands.guild_only()
+    @discord.app_commands.command(name="vcunwhitelist",description="Revoke a member's access to a locked voice channel")
+    @discord.app_commands.describe(user="Member to remove",channel="Locked voice channel (defaults to your current VC)")
+    async def vcunwhitelist(self, interaction: discord.Interaction, user: discord.Member,
+                            channel: discord.VoiceChannel=None):
+        channel=await self.voice_channel(interaction,channel)
+        if channel is None:
+            return
+        if self.voice_exempt(user):
+            await self.voice_reply(interaction,"Rockstar and server owners retain voice-lock immunity.",True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        key=(interaction.guild_id,channel.id)
+        async with self.voice_lock_guard:
+            allowed=self.voice_locks.get(key)
+            if allowed is None:
+                await self.voice_reply(interaction,"That voice channel is not locked.",True)
+                return
+            updated=allowed-{user.id}
+            await self.save_voice_lock(key,updated)
+            disconnected=await self.disconnect_unlisted(user,channel,updated)
+        message=f"{user.mention} is no longer allowed in {channel.mention}."
+        if not disconnected:
+            await self.voice_reply(interaction,message+" Discord denied the immediate disconnect; check my Move Members permission.",True)
+            return
+        await self.voice_reply(interaction,message)
+
+    @discord.app_commands.guild_only()
+    @discord.app_commands.command(name="vcunlock",description="Unlock a voice channel and clear its voice whitelist")
+    @discord.app_commands.describe(channel="Locked voice channel (defaults to your current VC)")
+    async def vcunlock(self, interaction: discord.Interaction, channel: discord.VoiceChannel=None):
+        channel=await self.voice_channel(interaction,channel)
+        if channel is None:
+            return
+        await interaction.response.defer(ephemeral=True)
+        key=(interaction.guild_id,channel.id)
+        async with self.voice_lock_guard:
+            if key not in self.voice_locks:
+                await self.voice_reply(interaction,"That voice channel is not locked.",True)
+                return
+            async with self.bot.get_cog("Economy").db.pool.acquire() as c:
+                await c.execute("DELETE FROM rc_voice_locks WHERE guild_id=$1 AND channel_id=$2",*key)
+            self.voice_locks.pop(key,None)
+        await self.voice_reply(interaction,f"{channel.mention} unlocked. The temporary whitelist has been cleared.")
 
 
 async def setup(bot):
