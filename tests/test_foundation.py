@@ -197,7 +197,7 @@ class FoundationTests(unittest.IsolatedAsyncioTestCase):
                 from cogs.giveaways import GiveawayView
                 self.assertTrue(any(isinstance(v,GiveawayView) and v.is_persistent() for v in bot.persistent_views))
                 self.assertIsNotNone(bot.get_cog("Economy").db.pool)
-                self.assertEqual(len(bot.tree.get_commands()),90)
+                self.assertEqual(len(bot.tree.get_commands()),98)
                 self.assertIsNone(bot.tree.get_command("music"))
                 self.assertIsNone(bot.tree.get_command("play"))
                 bot.tree.sync.assert_awaited_once_with()
