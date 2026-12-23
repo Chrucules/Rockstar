@@ -11,6 +11,7 @@ import wavelink
 
 from utils.embeds import branded_embed
 from utils.music_backend import MusicBackend
+from utils import native_youtube as native
 
 LOG = logging.getLogger(__name__)
 QUEUE_LIMIT = 75
@@ -55,12 +56,20 @@ class Music(commands.Cog):
         self.backend = MusicBackend(bot)
         self.locks = {}
         self.channels = {}
+        self.native_sessions = {}
+        self.native_probe = None
+        self.native_extract_guard = asyncio.Semaphore(2)
 
     async def cog_load(self):
         # Start asynchronously after Discord is ready; a music failure never blocks other cogs.
         self.backend.start()
+        self.native_probe=asyncio.create_task(native.probe())
 
     async def cog_unload(self):
+        if self.native_probe:
+            self.native_probe.cancel()
+        for session in list(self.native_sessions.values()):
+            await session.disconnect()
         await self.backend.close()
 
     def lock(self, guild_id):
@@ -80,7 +89,10 @@ class Music(commands.Cog):
 
     async def player(self, interaction):
         player = interaction.guild.voice_client
-        if not isinstance(player, wavelink.Player) or not player.connected:
+        session=self.native_sessions.get(interaction.guild_id)
+        if session and session.vc is player and session.connected:
+            player=session
+        if not isinstance(player, (wavelink.Player,native.NativeSession)) or not player.connected:
             await self.send(interaction, "Music", "Rockstar is not connected to voice.", True)
             return None
         if self.voice_channel(interaction) != player.channel:
@@ -93,7 +105,7 @@ class Music(commands.Cog):
     @app_commands.checks.cooldown(2, 10.0, key=lambda i: (i.guild_id, i.user.id))
     @app_commands.describe(query="Song name or HTTPS YouTube, SoundCloud, or Bandcamp URL", source="Optional search provider")
     @app_commands.choices(source=[app_commands.Choice(name="Auto (SoundCloud)", value="auto"),
-                                  app_commands.Choice(name="YouTube", value="youtube"),
+                                  app_commands.Choice(name="YouTube (native experimental)", value="youtube"),
                                   app_commands.Choice(name="SoundCloud", value="soundcloud")])
     async def play(self, interaction: discord.Interaction, query: str,
                    source: str = "auto"):
@@ -114,6 +126,14 @@ class Music(commands.Cog):
         if not permissions.connect or not permissions.speak:
             await self.send(interaction, "Music", "Rockstar needs Connect and Speak permissions in that channel.", True)
             return
+        is_url= "://" in query or query.startswith("//")
+        try:
+            is_youtube=(urlsplit(query).hostname in native.YT_HOSTS) if is_url else source=="youtube"
+        except ValueError:
+            is_youtube=False
+        if is_youtube:
+            await self.play_native(interaction,channel,query)
+            return
         if not self.backend.ready:
             self.backend.start()
             await self.send(interaction, "Music backend", "The audio engine is starting or unavailable. Try /music status, then retry /play.", True)
@@ -125,7 +145,7 @@ class Music(commands.Cog):
                 return
             player = interaction.guild.voice_client
             if player is not None and (not isinstance(player, wavelink.Player) or player.channel != channel):
-                await self.send(interaction, "Music", "Join Rockstar's current voice channel first.", True)
+                await self.send(interaction, "Music", "Join Rockstar's current voice channel first, and use /music stop before switching audio engines.", True)
                 return
             results = []
             for identifier in identifiers:
@@ -175,11 +195,57 @@ class Music(commands.Cog):
                         pass
                 await self.send(interaction, "Playback failed", "The voice connection or audio source failed. Try SoundCloud or check /music status.", True)
 
+    async def play_native(self,interaction,channel,query):
+        await interaction.response.defer(thinking=True)
+        async with self.lock(interaction.guild_id):
+            if self.voice_channel(interaction)!=channel:
+                await self.send(interaction,"Music","Your voice channel changed. Try again.",True)
+                return
+            existing=interaction.guild.voice_client
+            session=self.native_sessions.get(interaction.guild_id)
+            if existing and (not session or session.vc is not existing or session.channel!=channel):
+                await self.send(interaction,"Music","Stop the current player with /music stop before switching audio engines; join its voice channel first.",True)
+                return
+            if session and len(session.queue)>=QUEUE_LIMIT:
+                await self.send(interaction,"Music","Queue is full.",True)
+                return
+            try:
+                async with self.native_extract_guard:
+                    track,url=await native.resolve(query)
+            except (native.AudioError,asyncio.TimeoutError) as exc:
+                await self.send(interaction,"YouTube unavailable",str(exc) or "Extraction timed out. Try SoundCloud.",True)
+                return
+            except Exception as exc:
+                LOG.warning("Native extraction failed: %s",type(exc).__name__)
+                await self.send(interaction,"YouTube unavailable","Extraction failed. Try SoundCloud.",True)
+                return
+            if self.voice_channel(interaction)!=channel:
+                await self.send(interaction,"Music","Your voice channel changed. Try again.",True)
+                return
+            try:
+                if not existing or not session or not session.connected:
+                    voice=await channel.connect(timeout=20,self_deaf=True)
+                    async def notify(message):
+                        dest=self.bot.get_channel(self.channels.get(interaction.guild_id,0))
+                        if dest:
+                            try: await dest.send("⭐ "+message,allowed_mentions=discord.AllowedMentions.none())
+                            except discord.HTTPException: pass
+                    session=native.NativeSession(voice,notify)
+                    self.native_sessions[interaction.guild_id]=session
+                self.channels[interaction.guild_id]=interaction.channel_id
+                queued=session.enqueue(track,url)
+                await self.send(interaction,"Added to queue" if queued else "Playback requested",
+                                label(track)+"\nSource: native YouTube • Experimental. Listen in voice to confirm audio.")
+            except Exception as exc:
+                LOG.warning("Native voice connection failed: %s",type(exc).__name__)
+                await self.send(interaction,"Playback failed","Discord voice connection failed. Try SoundCloud or /music status.",True)
+
     @music.command(name="status", description="Check whether the experimental audio engine is available")
     async def status(self, interaction: discord.Interaction):
         state = "Ready (voice playback still needs testing)" if self.backend.ready else ("Disconnected — retry /play" if self.backend.state == "Ready" else self.backend.state)
         if self.backend.ready:
             state += "\nSources: " + ", ".join(self.backend.sources)
+        state += "\nNative YouTube: " + native.PROBE_STATE
         await self.send(interaction, "Music status", state, True)
 
     @music.command(name="queue", description="Show the current song and upcoming tracks")
@@ -237,7 +303,10 @@ class Music(commands.Cog):
         player = await self.player(interaction)
         if player:
             async with self.lock(interaction.guild_id):
-                player.autoplay = wavelink.AutoPlayMode.disabled
+                if isinstance(player,native.NativeSession):
+                    self.native_sessions.pop(interaction.guild_id,None)
+                else:
+                    player.autoplay = wavelink.AutoPlayMode.disabled
                 player.queue.reset()
                 await player.disconnect()
                 self.channels.pop(interaction.guild_id, None)
@@ -261,7 +330,10 @@ class Music(commands.Cog):
     async def loop(self, interaction: discord.Interaction, enabled: bool):
         player = await self.player(interaction)
         if player:
-            player.queue.mode = wavelink.QueueMode.loop if enabled else wavelink.QueueMode.normal
+            if isinstance(player,native.NativeSession):
+                player.loop_enabled=enabled
+            else:
+                player.queue.mode = wavelink.QueueMode.loop if enabled else wavelink.QueueMode.normal
             await self.send(interaction, "Loop", "Enabled." if enabled else "Disabled.")
 
     @commands.Cog.listener()
