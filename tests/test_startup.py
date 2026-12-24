@@ -29,7 +29,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                     bot.tree.add_command(cmd)
         names={c.name for c in bot.tree.get_commands()}
         self.assertLessEqual(len(names),100)
-        self.assertTrue({"help","balance","economyadmin","blackjack","autorole","cosmetic","trade","wordle","giveaway"}<=names)
+        self.assertTrue({"help","balance","economyadmin","blackjack","autorole","cosmetic","trade","wordle","giveaway","antiraid","antinuke"}<=names)
         self.assertTrue({"play","music"}.isdisjoint(names))
         self.assertNotIn("Music", cogs)
         fake=SimpleNamespace(cogs=cogs,get_cog=cogs.get)
@@ -38,6 +38,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Owner",public)
         self.assertIn("Owner",owner)
         self.assertIn("Giveaways",public)
+        self.assertTrue(any(name=="antinuke on" for name,_ in public["Moderation"][1]))
         self.assertNotIn("Music", public)
         self.assertNotIn("Music", owner)
         self.assertTrue(any(name=="economyadmin freeze" for name,_ in owner["Owner"][1]))

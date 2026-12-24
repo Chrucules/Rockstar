@@ -39,6 +39,26 @@ class FoundationTests(unittest.IsolatedAsyncioTestCase):
         return SimpleNamespace(id=next(self.ids),guild_id=1,user=SimpleNamespace(id=user),
             response=SimpleNamespace(defer=AsyncMock()),followup=SimpleNamespace(send=AsyncMock()))
 
+    async def test_protection_settings_and_incidents_persist_by_guild(self):
+        from dataclasses import replace
+        from utils.protection import ProtectionStore, defaults
+        store=ProtectionStore(self.db.pool)
+        self.assertEqual(await store.initialize(),{})
+        settings=replace(defaults("antinuke"),enabled=True,channel_id=123,threshold=4,trusted=(42,43))
+        await store.save(1,"antinuke",settings)
+        await store.save(1,"antiraid",replace(defaults("antiraid"),enabled=True,channel_id=124))
+        await store.save(2,"antinuke",replace(defaults("antinuke"),channel_id=125))
+        reloaded=await ProtectionStore(self.db.pool).initialize()
+        self.assertEqual(reloaded[1,"antinuke"],settings)
+        self.assertTrue(reloaded[1,"antiraid"].enabled)
+        self.assertFalse(reloaded[2,"antinuke"].enabled)
+        for n in range(101):
+            await store.incident(1,"antinuke",f"incident {n}")
+        self.assertEqual((await store.recent(1,"antinuke"))[0]["details"],"incident 100")
+        self.assertEqual(await store.recent(2,"antinuke"),[])
+        async with self.db.pool.acquire() as conn:
+            self.assertEqual(await conn.fetchval("SELECT count(*) FROM rc_protection_incidents"),100)
+
     async def test_concurrent_account_creation_and_duplicate_transfer(self):
         opened=await asyncio.gather(*(self.db.balance(1,10) for _ in range(8)))
         self.assertTrue(all(r["wallet"]==1000 for r in opened))
@@ -192,12 +212,15 @@ class FoundationTests(unittest.IsolatedAsyncioTestCase):
             bot.tree.sync=AsyncMock(return_value=[])
             async with bot:
                 await bot.setup_hook()
-                self.assertEqual(len(bot.cogs),26)
+                self.assertEqual(len(bot.cogs),27)
+                self.assertIsNotNone(bot.get_cog("Protection"))
                 self.assertIsNone(bot.get_cog("Music"))
                 from cogs.giveaways import GiveawayView
                 self.assertTrue(any(isinstance(v,GiveawayView) and v.is_persistent() for v in bot.persistent_views))
                 self.assertIsNotNone(bot.get_cog("Economy").db.pool)
-                self.assertEqual(len(bot.tree.get_commands()),98)
+                self.assertEqual(len(bot.tree.get_commands()),100)
+                self.assertIsNotNone(bot.tree.get_command("antiraid"))
+                self.assertIsNotNone(bot.tree.get_command("antinuke"))
                 self.assertIsNone(bot.tree.get_command("music"))
                 self.assertIsNone(bot.tree.get_command("play"))
                 bot.tree.sync.assert_awaited_once_with()

@@ -10,6 +10,7 @@ from datetime import timedelta
 from utils.embeds import section_helpers
 create_embed, success, error, info = section_helpers("Security")
 from utils.permissions import can_target
+from utils.protection import dangerous
 from config import OWNER_ID
 
 
@@ -208,6 +209,11 @@ class Moderation(commands.Cog):
     # ==========================
 
 
+    def report_protected_action(self, interaction, action):
+        if callable(getattr(self.bot, "dispatch", None)) and self.bot.get_cog("Protection") is not None:
+            self.bot.dispatch("rockstar_protected_action", interaction.guild, interaction.user.id,
+                              interaction.id, action)
+
     @staticmethod
     def role_error(guild, moderator, role):
         if role.is_default() or role.managed:
@@ -309,6 +315,8 @@ class Moderation(commands.Cog):
             )
             return
 
+        if dangerous(selected_role.permissions):
+            self.report_protected_action(interaction, "Rockstar /role")
         logging.getLogger(__name__).info(
             "/role guild=%s moderator=%s target=%s action=%s role=%s",
             guild.id, moderator.id, user.id, action, selected_role.id
@@ -491,6 +499,7 @@ class Moderation(commands.Cog):
 
 
         await user.kick()
+        self.report_protected_action(interaction, "Rockstar /kick")
 
 
         await interaction.response.send_message(
@@ -529,6 +538,7 @@ class Moderation(commands.Cog):
 
 
         await user.ban()
+        self.report_protected_action(interaction, "Rockstar /ban")
 
 
         await interaction.response.send_message(
@@ -606,6 +616,8 @@ class Moderation(commands.Cog):
             except discord.HTTPException:
                 await interaction.followup.send(embed=error("Discord could not update this channel. The saved permission state is retained for retry."),ephemeral=True)
                 return
+            if locked:
+                self.report_protected_action(interaction, "Rockstar /lock")
             if not locked:
                 async with pool.acquire() as c:
                     await c.execute("UPDATE rc_channel_locks SET active=FALSE WHERE guild_id=$1 AND channel_id=$2",guild.id,channel.id)
