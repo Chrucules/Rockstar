@@ -60,6 +60,11 @@ LEAVE_CHANNEL_ID = discord_id("ROCKSTAR_LEAVE_CHANNEL_ID", 1529493555779993600)
 # Optional staging-only command registration. Unset in production.
 TEST_GUILD_ID = discord_id("ROCKSTAR_TEST_GUILD_ID")
 
+# Automatic security runs only in the configured guild. When unset in
+# production, bind to the existing welcome channel's guild on first ready.
+PROTECTION_GUILD_ID = discord_id("ROCKSTAR_PROTECTION_GUILD_ID", TEST_GUILD_ID)
+PROTECTION_LOG_CHANNEL_ID = discord_id("ROCKSTAR_PROTECTION_LOG_CHANNEL_ID")
+
 
 # ==========================
 # JOIN EMBED

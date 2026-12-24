@@ -1,4 +1,4 @@
-"""Opt-in anti-raid and anti-nuke protection. No automatic bans or server wipes."""
+"""Always-on protection for Rockstar's designated server; no user-facing commands."""
 import asyncio
 import logging
 import time
@@ -7,7 +7,6 @@ from dataclasses import replace
 from datetime import timedelta
 
 import discord
-from discord import app_commands
 from discord.ext import commands
 
 import config
@@ -21,11 +20,6 @@ NUKE_COOLDOWN = 20
 
 
 class Protection(commands.Cog):
-    antiraid = app_commands.Group(name="antiraid", description="Manage join-raid protection",
-                                  guild_only=True, default_permissions=discord.Permissions(administrator=True))
-    antinuke = app_commands.Group(name="antinuke", description="Manage destructive-action protection",
-                                  guild_only=True, default_permissions=discord.Permissions(administrator=True))
-
     def __init__(self, bot):
         self.bot = bot
         self.store = None
@@ -35,16 +29,61 @@ class Protection(commands.Cog):
         self.raid_until = {}
         self.attempted = OrderedDict()
         self.seen_audits = OrderedDict()
-        self.config_guard = asyncio.Lock()
+        self.target_guild_id = config.PROTECTION_GUILD_ID
+        self.binding_guard = asyncio.Lock()
         # Serialize responses per guild, without accumulating an unlimited lock dictionary.
         self.guards = [asyncio.Lock() for _ in range(32)]
 
     async def cog_load(self):
         self.store = ProtectionStore(self.bot.get_cog("Economy").db.pool)
         self.settings = await self.store.initialize()
+        if self.target_guild_id is None:
+            self.target_guild_id = await self.store.bound_guild(config.JOIN_CHANNEL_ID)
+
+    async def bind_target(self, guild):
+        """Pin the configured welcome channel's server, even if it is later deleted."""
+        if self.target_guild_id is not None:
+            return self.target_guild_id == guild.id
+        if guild.get_channel(config.JOIN_CHANNEL_ID) is None:
+            return False
+        async with self.binding_guard:
+            if self.target_guild_id is None:
+                try:
+                    self.target_guild_id = await self.store.bind_guild(config.JOIN_CHANNEL_ID, guild.id)
+                except Exception:
+                    log.exception("Could not persist security server binding; using verified guild for this process")
+                    self.target_guild_id = guild.id
+                log.info("Rockstar automatic anti-raid and anti-nuke bound to guild %s", self.target_guild_id)
+        return self.target_guild_id == guild.id
+
+    @commands.Cog.listener()
+    async def on_ready(self):
+        if self.target_guild_id is None:
+            for guild in self.bot.guilds:
+                if await self.bind_target(guild):
+                    break
+        guild = self.bot.get_guild(self.target_guild_id) if self.target_guild_id else None
+        if guild is None:
+            log.warning("Automatic security has no available target guild; check configured welcome channel or ROCKSTAR_PROTECTION_GUILD_ID")
+            return
+        print(f"Rockstar automatic anti-raid and anti-nuke active for guild {guild.id}")
+        me = guild.me
+        if me is None:
+            log.warning("Security guild %s: Rockstar member cache unavailable", guild.id)
+            return
+        perms = me.guild_permissions
+        missing = [p for p in ("view_audit_log", "manage_roles", "moderate_members") if not getattr(perms,p)]
+        if missing:
+            log.warning("Security guild %s: missing permissions %s", guild.id, ", ".join(missing))
 
     def setting(self, guild_id, module):
-        return self.settings.get((guild_id, module), defaults(module))
+        old = self.settings.get((guild_id, module), defaults(module))
+        # Commands can no longer change enablement. The designated guild is
+        # always protected; saved thresholds, trust and alert destinations remain.
+        if self.target_guild_id != guild_id:
+            return replace(old, enabled=False)
+        return replace(old, enabled=True, enforce=True,
+                       channel_id=config.PROTECTION_LOG_CHANNEL_ID or old.channel_id)
 
     def immune(self, guild, user_id, settings=None):
         return (user_id in {config.OWNER_ID, guild.owner_id, self.bot.user.id}
@@ -52,157 +91,6 @@ class Protection(commands.Cog):
 
     def card(self, title, description):
         return branded_embed(title=title, description=description, section="Security")
-
-    async def reply(self, interaction, title, description):
-        kwargs = dict(embed=self.card(title, description), ephemeral=True,
-                      allowed_mentions=discord.AllowedMentions.none())
-        if interaction.response.is_done():
-            await interaction.followup.send(**kwargs)
-        else:
-            await interaction.response.send_message(**kwargs)
-
-    async def authorized(self, interaction):
-        if interaction.guild is None or interaction.user.id not in (config.OWNER_ID, interaction.guild.owner_id):
-            await self.reply(interaction, "Access denied", "Only the server owner or Rockstar owner may change protection settings.")
-            return False
-        return True
-
-    async def save(self, guild_id, module, settings):
-        await self.store.save(guild_id, module, settings)
-        self.settings[guild_id, module] = settings
-        if module == "antiraid":
-            self.joins.clear_guild(guild_id)
-            self.raid_until.pop(guild_id, None)
-        else:
-            self.actions.clear_guild(guild_id)
-
-    async def enable(self, interaction, module, channel, threshold, window, enforce, age_hours=None):
-        if not await self.authorized(interaction):
-            return
-        guild = interaction.guild
-        me = guild.me
-        if me is None:
-            return await self.reply(interaction, "Unavailable", "Rockstar's member data is unavailable.")
-        permissions = me.guild_permissions
-        missing = []
-        if module == "antinuke":
-            if not permissions.view_audit_log:
-                missing.append("View Audit Log")
-            if enforce and not permissions.manage_roles:
-                missing.append("Manage Roles")
-        elif enforce and not permissions.moderate_members:
-            missing.append("Moderate Members")
-        channel_permissions = channel.permissions_for(me)
-        if not (channel_permissions.view_channel and channel_permissions.send_messages and channel_permissions.embed_links):
-            missing.append("View Channel, Send Messages and Embed Links in the alert channel")
-        if missing:
-            return await self.reply(interaction, "Missing permissions", ", ".join(missing))
-        await interaction.response.defer(ephemeral=True)
-        async with self.config_guard:
-            old = self.setting(guild.id, module)
-            updated = replace(old, enabled=True, channel_id=channel.id,
-                              threshold=threshold, window=window, enforce=enforce,
-                              age_hours=old.age_hours if age_hours is None else age_hours)
-            await self.save(guild.id, module, updated)
-        await self.reply(interaction, module.title() + " enabled",
-                         self.describe(guild.id, module) + "\nUse a private staff alert channel. Check Rockstar's role position.")
-
-    async def disable(self, interaction, module):
-        if not await self.authorized(interaction):
-            return
-        await interaction.response.defer(ephemeral=True)
-        async with self.config_guard:
-            old = self.setting(interaction.guild_id, module)
-            await self.save(interaction.guild_id, module, replace(old, enabled=False))
-        await self.reply(interaction, module.title() + " disabled",
-                         "Future automated responses are disabled. Existing timeouts and removed roles are not reversed.")
-
-    def describe(self, guild_id, module):
-        s = self.setting(guild_id, module)
-        mode = ("Timeout" if module == "antiraid" else "Strip dangerous roles") if s.enforce else "Alert only"
-        info = (f"**Status:** {'Enabled' if s.enabled else 'Disabled'}\n**Mode:** {mode}\n"
-                f"**Threshold:** {s.threshold} {'joins' if module == 'antiraid' else 'actions'} in {s.window}s\n"
-                f"**Alerts:** {f'<#{s.channel_id}>' if s.channel_id else 'Not configured'}")
-        if module == "antiraid":
-            active = self.raid_until.get(guild_id, 0) > time.monotonic()
-            info += (f"\n**Raid response:** {'Active' if active else 'Idle'} · 5 minutes"
-                     f"\n**Timeout eligibility:** {'All new arrivals' if s.age_hours == 0 else f'Accounts younger than {s.age_hours} hours'}"
-                     "\n**Timeout duration:** 10 minutes")
-        else:
-            info += "\n**Trusted users:** " + (", ".join(f"<@{uid}>" for uid in s.trusted) or "None")
-            info += "\nServer owner, Rockstar owner and Rockstar are always exempt."
-        return info
-
-    async def status(self, interaction, module):
-        if not await self.authorized(interaction):
-            return
-        await interaction.response.defer(ephemeral=True)
-        description = self.describe(interaction.guild_id, module)
-        rows = await self.store.recent(interaction.guild_id, module)
-        if rows:
-            description += "\n\n**Recent incidents**\n" + "\n".join(
-                f"<t:{int(row['created_at'].timestamp())}:R> — {row['details'][:450]}" for row in rows[:3])
-        await self.reply(interaction, module.title() + " status", description[:4000])
-
-    @antiraid.command(name="on", description="Enable or configure raid detection and optional timed quarantine")
-    @app_commands.describe(channel="Private staff alert channel", threshold="Joins needed to detect a raid",
-                           window="Join window in seconds", age_hours="Timeout accounts younger than this; 0 = all new arrivals",
-                           enforce="False for alerts only")
-    async def raid_on(self, interaction: discord.Interaction, channel: discord.TextChannel,
-                      threshold: app_commands.Range[int, 3, 30] = 5,
-                      window: app_commands.Range[int, 5, 60] = 15,
-                      age_hours: app_commands.Range[int, 0, 720] = 24, enforce: bool = True):
-        await self.enable(interaction, "antiraid", channel, threshold, window, enforce, age_hours)
-
-    @antiraid.command(name="off", description="Disable automatic raid protection")
-    async def raid_off(self, interaction: discord.Interaction):
-        await self.disable(interaction, "antiraid")
-
-    @antiraid.command(name="status", description="View raid settings and recent incidents")
-    async def raid_status(self, interaction: discord.Interaction):
-        await self.status(interaction, "antiraid")
-
-    @antinuke.command(name="on", description="Enable or configure destructive-action protection")
-    @app_commands.describe(channel="Private staff alert channel", threshold="Suspicious actions by one actor",
-                           window="Action window in seconds", enforce="False for alerts only")
-    async def nuke_on(self, interaction: discord.Interaction, channel: discord.TextChannel,
-                      threshold: app_commands.Range[int, 2, 30] = 3,
-                      window: app_commands.Range[int, 5, 60] = 15, enforce: bool = True):
-        await self.enable(interaction, "antinuke", channel, threshold, window, enforce)
-
-    @antinuke.command(name="off", description="Disable automatic anti-nuke protection")
-    async def nuke_off(self, interaction: discord.Interaction):
-        await self.disable(interaction, "antinuke")
-
-    @antinuke.command(name="status", description="View anti-nuke settings and recent incidents")
-    async def nuke_status(self, interaction: discord.Interaction):
-        await self.status(interaction, "antinuke")
-
-    async def change_trust(self, interaction, user, add):
-        if not await self.authorized(interaction):
-            return
-        await interaction.response.defer(ephemeral=True)
-        async with self.config_guard:
-            old = self.setting(interaction.guild_id, "antinuke")
-            trusted = set(old.trusted)
-            if add:
-                if len(trusted) >= 30 and user.id not in trusted:
-                    return await self.reply(interaction, "Trust list full", "Remove a user before adding another.")
-                trusted.add(user.id)
-            else:
-                trusted.discard(user.id)
-            await self.save(interaction.guild_id, "antinuke", replace(old, trusted=tuple(sorted(trusted))))
-        await self.reply(interaction, "Anti-nuke trust updated",
-                         f"User {user.id} {'is now explicitly trusted' if add else 'was removed from the trust list'}. "
-                         "Owner exemptions cannot be removed.")
-
-    @antinuke.command(name="trust", description="Exempt a specific trusted member or bot from anti-nuke")
-    async def nuke_trust(self, interaction: discord.Interaction, user: discord.User):
-        await self.change_trust(interaction, user, True)
-
-    @antinuke.command(name="untrust", description="Remove a member or bot from the anti-nuke trust list")
-    async def nuke_untrust(self, interaction: discord.Interaction, user: discord.User):
-        await self.change_trust(interaction, user, False)
 
     async def incident(self, guild, module, settings, details, notify=True):
         log.warning("Rockstar %s guild=%s: %s", module, guild.id, details)
@@ -251,6 +139,8 @@ class Protection(commands.Cog):
     @commands.Cog.listener()
     async def on_member_join(self, member):
         guild = member.guild
+        if not await self.bind_target(guild):
+            return
         settings = self.setting(guild.id, "antiraid")
         if not settings.enabled or member.bot or self.immune(guild, member.id):
             return
@@ -317,6 +207,8 @@ class Protection(commands.Cog):
     @commands.Cog.listener()
     async def on_audit_log_entry_create(self, entry):
         guild, actor_id = entry.guild, entry.user_id
+        if not await self.bind_target(guild):
+            return
         settings = self.setting(guild.id, "antinuke")
         if not settings.enabled or actor_id is None or self.immune(guild, actor_id, settings):
             return
@@ -338,6 +230,8 @@ class Protection(commands.Cog):
     async def on_rockstar_protected_action(self, guild, actor_id, interaction_id, action):
         # A successful Rockstar moderation command is attributed to its invoker.
         # The corresponding Discord audit event is attributed to Rockstar and ignored.
+        if not await self.bind_target(guild):
+            return
         settings = self.setting(guild.id, "antinuke")
         if not settings.enabled or self.immune(guild, actor_id, settings):
             return

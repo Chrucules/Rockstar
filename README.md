@@ -13,7 +13,7 @@ real money, purchasable currency, or redeemable for anything of monetary value.
 | Assets | Businesses, simulated stocks, shop, inventory, collectibles, gifting, trades and cosmetics |
 | Entertainment | 8-ball, would-you-rather, truth-or-dare, ship, number guessing, tic-tac-toe, connect four, hangman, Wordle-style guessing, trivia, quizzes, memes and fun-game stats |
 | Giveaways | Free entry, enter/leave buttons, live counts, automatic winner announcements, staff end/cancel/reroll, persistent across restarts |
-| Protection | Opt-in join-burst anti-raid and audit-log anti-nuke, private alerts, owner-controlled settings and persistent incident history |
+| Protection | Automatic join-burst anti-raid and audit-log anti-nuke on the configured server, private alerts and persistent incident history |
 | Existing server tools | Moderation, autorole, welcome/leave, utilities, owner controls, safety backup/restore, eval, help |
 | Owner economy controls | Balance adjustments, account inspection, freeze, maintenance, game cancellation and read-only reconciliation |
 
@@ -56,39 +56,32 @@ PostgreSQL (guild-scoped balances, ledger, games, assets, owner state)
 - Session-based entertainment views may expire or reset after a restart.
 
 
-## Anti-raid and anti-nuke
+## Automatic anti-raid and anti-nuke
 
-Both modules are per server and disabled until explicitly enabled by the Discord
-server owner or Rockstar owner. Use a private staff text channel for alerts.
+Protection runs automatically in Rockstar's designated server, not other
+guilds. There are no protection slash commands or enablement steps. The target
+is `ROCKSTAR_PROTECTION_GUILD_ID` when set, the test guild in staging, or the
+guild containing Rockstar's configured welcome channel. The discovered guild
+is pinned in PostgreSQL so channel deletion does not disable it.
 
-- `/antiraid on channel:#security-logs`: by default, five distinct human joins
-  in 15 seconds start a five-minute raid response. Rockstar attempts a 10-minute
-  Discord timeout on recent and subsequent arrivals whose accounts are younger
-  than 24 hours. Set `age_hours:0` to include every new arrival, or
-  `enforce:false` to monitor without punishment. This does not prevent joining or
-  automatically ban members.
-- `/antinuke on channel:#security-logs`: by default, three suspicious audit-log
-  actions by the same actor in 15 seconds trigger removal of manageable roles
-  with dangerous permissions. Actions include rapid channel/role changes,
-  bans/kicks, webhooks, bot additions and privileged role changes. Set
-  `enforce:false` for an alert-only trial. The server owner, Rockstar owner and
-  Rockstar itself are always exempt; ordinary administrators are not.
-- `/antinuke trust user:@member` / `/antinuke untrust user:@member` configure explicit
-  exemptions. Use sparingly: trusted accounts can bypass detection.
-- Both command groups have `status` and `off` subcommands. Settings and the latest
-  100 incidents per module/server persist in PostgreSQL. Live burst windows and
-  cooldowns reset on restart. Incidents include removed role IDs for manual review.
-
-Grant View Audit Log and Manage Roles for anti-nuke, Moderate Members for
-anti-raid, and alert-channel View Channel, Send Messages and Embed Links.
-Position Rockstar's role above the members/roles it must contain. Discord
-hierarchy and managed roles cannot be bypassed. Alerts fall back to an attempted
-DM to the server owner if the configured channel is unavailable. Audit events
-arrive after the action: damage already done is not automatically undone.
-Actions performed through other bots are attributed to those bots, not their
-human command users. Rockstar additionally attributes its own successful /kick, /ban, /lock and dangerous /role changes to their invokers. Anti-raid/anti-nuke is best-effort and does not replace
-Discord's native AutoMod, verification, MFA or backups. Disable protection or
-use alert-only mode during sanctioned bulk server changes.
+- Anti-raid: five distinct human joins in 15 seconds start a five-minute raid
+  response. Rockstar attempts a ten-minute timeout on recent and subsequent
+  arrivals with accounts younger than 24 hours.
+- Anti-nuke: three suspicious attributed audit actions in 15 seconds trigger
+  removal of manageable roles with dangerous permissions. The server owner,
+  Rockstar owner and Rockstar itself are exempt; ordinary administrators
+  are not. Prior explicitly trusted accounts and saved thresholds are retained.
+- Previously saved alert channels are retained. Optionally configure a private
+  `ROCKSTAR_PROTECTION_LOG_CHANNEL_ID`; otherwise alerts are attempted via DM
+  to the server owner. Recent incidents and removed role IDs persist in PostgreSQL.
+- Grant View Audit Log and Manage Roles for anti-nuke, Moderate Members for
+  anti-raid, and position Rockstar above roles it needs to contain.
+- Audit actions arrive after damage has occurred; no automatic restoration,
+  bans or server wipes are performed. Rockstar additionally attributes its
+  successful kick, ban, lock and dangerous role commands to their human
+  invokers. Actions by other bots are attributed to those bots.
+- Burst windows reset on restart. Discord hierarchy/managed roles cannot be
+  bypassed. Protection does not replace native AutoMod, MFA or backups.
 
 ## Running locally
 

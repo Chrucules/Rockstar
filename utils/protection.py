@@ -95,6 +95,9 @@ class ProtectionStore:
                     guild_id BIGINT NOT NULL, module TEXT NOT NULL,
                     settings JSONB NOT NULL, PRIMARY KEY(guild_id, module)
                 );
+                CREATE TABLE IF NOT EXISTS rc_protection_binding (
+                    welcome_channel_id BIGINT PRIMARY KEY, guild_id BIGINT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS rc_protection_incidents (
                     id BIGSERIAL PRIMARY KEY, guild_id BIGINT NOT NULL,
                     module TEXT NOT NULL, details TEXT NOT NULL,
@@ -109,6 +112,21 @@ class ProtectionStore:
                     **json.loads(r["settings"]),
                     "trusted": tuple(json.loads(r["settings"]).get("trusted", [])),
                 }) for r in rows}
+
+    async def bound_guild(self, welcome_channel_id):
+        async with self.pool.acquire() as conn:
+            return await conn.fetchval(
+                "SELECT guild_id FROM rc_protection_binding WHERE welcome_channel_id=$1",
+                welcome_channel_id)
+
+    async def bind_guild(self, welcome_channel_id, guild_id):
+        async with self.pool.acquire() as conn:
+            # Never switch to a different guild silently once bound.
+            return await conn.fetchval("""
+                INSERT INTO rc_protection_binding(welcome_channel_id,guild_id)
+                VALUES($1,$2) ON CONFLICT(welcome_channel_id) DO UPDATE
+                SET guild_id=rc_protection_binding.guild_id RETURNING guild_id
+            """, welcome_channel_id, guild_id)
 
     async def save(self, guild_id, module, settings):
         async with self.pool.acquire() as conn:

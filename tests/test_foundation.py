@@ -44,6 +44,10 @@ class FoundationTests(unittest.IsolatedAsyncioTestCase):
         from utils.protection import ProtectionStore, defaults
         store=ProtectionStore(self.db.pool)
         self.assertEqual(await store.initialize(),{})
+        self.assertIsNone(await store.bound_guild(123))
+        self.assertEqual(await store.bind_guild(123,1),1)
+        self.assertEqual(await store.bind_guild(123,2),1)
+        self.assertEqual(await ProtectionStore(self.db.pool).bound_guild(123),1)
         settings=replace(defaults("antinuke"),enabled=True,channel_id=123,threshold=4,trusted=(42,43))
         await store.save(1,"antinuke",settings)
         await store.save(1,"antiraid",replace(defaults("antiraid"),enabled=True,channel_id=124))
@@ -218,9 +222,9 @@ class FoundationTests(unittest.IsolatedAsyncioTestCase):
                 from cogs.giveaways import GiveawayView
                 self.assertTrue(any(isinstance(v,GiveawayView) and v.is_persistent() for v in bot.persistent_views))
                 self.assertIsNotNone(bot.get_cog("Economy").db.pool)
-                self.assertEqual(len(bot.tree.get_commands()),100)
-                self.assertIsNotNone(bot.tree.get_command("antiraid"))
-                self.assertIsNotNone(bot.tree.get_command("antinuke"))
+                self.assertEqual(len(bot.tree.get_commands()),98)
+                self.assertIsNone(bot.tree.get_command("antiraid"))
+                self.assertIsNone(bot.tree.get_command("antinuke"))
                 self.assertIsNone(bot.tree.get_command("music"))
                 self.assertIsNone(bot.tree.get_command("play"))
                 bot.tree.sync.assert_awaited_once_with()

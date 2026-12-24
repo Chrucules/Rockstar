@@ -4,7 +4,7 @@ from discord.ext import commands
 from config import EMBED_COLOR, FOOTER_TEXT, OWNER_ID
 
 CATEGORIES = (
-    ("Moderation", ("Moderation","Protection"),"🛡️"),
+    ("Moderation", ("Moderation",),"🛡️"),
     ("Utility", ("Utility","Welcome","Help"),"🛠️"),
     ("Economy", ("Economy","EconomyExtras","RewardsExtra","Achievements"),"💰"),
     ("Casino", ("Casino","Blackjack","Mines","Poker","Jackpot","RPSDuel","CoinflipDuel","CasinoControls"),"🎲"),

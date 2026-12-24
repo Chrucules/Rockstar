@@ -2,7 +2,7 @@ import unittest
 from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace as NS
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import discord
 
@@ -48,6 +48,7 @@ class WindowTests(unittest.TestCase):
 class ProtectionTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.cog = Protection(NS(user=NS(id=99)))
+        self.cog.target_guild_id = 1
         self.cog.store = NS(save=AsyncMock(), recent=AsyncMock(return_value=[]), incident=AsyncMock())
         self.guild = NS(id=1, owner_id=100, me=NS(
             guild_permissions=discord.Permissions(manage_roles=True, moderate_members=True),
@@ -66,18 +67,39 @@ class ProtectionTests(unittest.IsolatedAsyncioTestCase):
         return NS(id=eid, user_id=uid, guild=self.guild, action=action,
                   created_at=discord.utils.utcnow())
 
-    async def test_disabled_and_owner_only(self):
+    async def test_only_designated_guild_is_protected(self):
         self.cog.strip_roles = AsyncMock()
+        self.cog.target_guild_id = 2
+        self.cog.settings[1, "antinuke"] = replace(defaults("antinuke"), enabled=True)
         for i in range(10):
             await self.cog.on_audit_log_entry_create(self.audit(i, 200))
         self.cog.strip_roles.assert_not_awaited()
-        self.cog.reply = AsyncMock()
-        i = NS(guild=self.guild, user=NS(id=200, guild_permissions=discord.Permissions(administrator=True)))
-        self.assertFalse(await self.cog.authorized(i))
-        i.user.id = self.guild.owner_id
-        self.assertTrue(await self.cog.authorized(i))
-        i.user.id = config.OWNER_ID
-        self.assertTrue(await self.cog.authorized(i))
+        self.assertFalse(self.cog.setting(1, "antinuke").enabled)
+        self.assertTrue(self.cog.setting(2, "antinuke").enabled)
+        self.assertTrue(self.cog.setting(2, "antiraid").enabled)
+        self.assertEqual(self.cog.get_app_commands(), [])
+
+    async def test_automatically_binds_welcome_guild_and_reloads_binding(self):
+        self.cog.target_guild_id = None
+        self.guild.get_channel = Mock(return_value=None)
+        self.cog.store.bind_guild = AsyncMock(return_value=1)
+        self.assertFalse(await self.cog.bind_target(self.guild))
+        self.cog.store.bind_guild.assert_not_awaited()
+        self.guild.get_channel.return_value = NS(id=config.JOIN_CHANNEL_ID)
+        self.assertTrue(await self.cog.bind_target(self.guild))
+        self.cog.store.bind_guild.assert_awaited_once_with(config.JOIN_CHANNEL_ID, 1)
+        self.guild.get_channel.return_value = None
+        self.assertTrue(await self.cog.bind_target(self.guild))
+        self.assertFalse(await self.cog.bind_target(NS(id=2)))
+        self.assertTrue(self.cog.setting(1, "antiraid").enabled)
+
+        store = NS(initialize=AsyncMock(return_value={}), bound_guild=AsyncMock(return_value=1))
+        self.cog.bot.get_cog = Mock(return_value=NS(db=NS(pool=None)))
+        self.cog.target_guild_id = None
+        with patch.dict(self.cog.cog_load.__func__.__globals__, {"ProtectionStore": Mock(return_value=store)}):
+            await self.cog.cog_load()
+        self.assertEqual(self.cog.target_guild_id,1)
+        self.assertTrue(self.cog.setting(1,"antinuke").enabled)
 
     async def test_join_burst_times_out_only_eligible_and_active_arrivals(self):
         s = replace(defaults("antiraid"), enabled=True)
@@ -95,15 +117,17 @@ class ProtectionTests(unittest.IsolatedAsyncioTestCase):
         members[2].timeout.assert_not_awaited()
         await self.cog.on_member_join(members[6])
         members[6].timeout.assert_awaited_once()
-        await self.cog.save(1, "antiraid", replace(s, enabled=False))
-        self.assertNotIn(1, self.cog.raid_until)
+        self.cog.settings[1, "antiraid"] = replace(s, enabled=False)
+        self.assertTrue(self.cog.setting(1, "antiraid").enabled)
 
-    async def test_raid_alert_only_does_not_timeout(self):
-        self.cog.settings[1, "antiraid"] = replace(defaults("antiraid"), enabled=True, enforce=False)
-        for uid in range(1, 6):
-            await self.cog.on_member_join(self.member(uid))
-        self.guild.get_member.assert_not_called()
-        self.cog.incident.assert_awaited_once()
+    async def test_legacy_disabled_or_alert_only_settings_do_not_disable_protection(self):
+        legacy = replace(defaults("antiraid"), enabled=False, enforce=False, channel_id=123, threshold=4)
+        self.cog.settings[1, "antiraid"] = legacy
+        current = self.cog.setting(1, "antiraid")
+        self.assertTrue(current.enabled)
+        self.assertTrue(current.enforce)
+        self.assertEqual(current.channel_id,123)
+        self.assertEqual(current.threshold,4)
 
     async def test_raid_timeout_respects_permissions_and_longer_timeout(self):
         s = defaults("antiraid")
@@ -114,7 +138,7 @@ class ProtectionTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(await self.cog.timeout_join(self.guild, member.id, s))
             member.timeout.assert_not_awaited()
 
-    async def test_nuke_actor_isolation_dedup_exemptions_and_alert_only(self):
+    async def test_nuke_actor_isolation_dedup_exemptions_and_always_on(self):
         s = replace(defaults("antinuke"), enabled=True, trusted=(101,))
         self.cog.settings[1, "antinuke"] = s
         self.cog.strip_roles = AsyncMock(return_value="contained")
@@ -133,8 +157,8 @@ class ProtectionTests(unittest.IsolatedAsyncioTestCase):
         self.cog.settings[1, "antinuke"] = replace(s, enforce=False)
         for eid in range(30,33):
             await self.cog.on_audit_log_entry_create(self.audit(eid, 203))
-        self.assertEqual(self.cog.strip_roles.await_count, 1)
-        self.assertIn("Alert-only", self.cog.incident.call_args.args[-1])
+        self.assertEqual(self.cog.strip_roles.await_count, 2)
+        self.assertNotIn("Alert-only", self.cog.incident.call_args.args[-1])
 
     async def test_rockstar_proxy_actions_share_audit_window(self):
         settings = replace(defaults("antinuke"), enabled=True)
