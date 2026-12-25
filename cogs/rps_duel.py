@@ -1,5 +1,5 @@
 import discord
-from utils.embeds import branded_embed
+from utils.embeds import branded_embed, duel_error_message
 from discord import app_commands
 from discord.ext import commands, tasks
 import logging
@@ -49,11 +49,11 @@ class RPSDuel(commands.Cog):
             await c.execute("DELETE FROM rc_rps_duels WHERE id=$1",row["id"])
         await c.execute("DELETE FROM rc_rps_duels WHERE expires<=now() AND settled")
 
-    async def run(self,i,action):
-        await i.response.defer(ephemeral=True)
+    async def run(self,i,action, *, private=False):
+        await i.response.defer(ephemeral=private)
         economy=self.bot.get_cog("Economy")
         if economy is None or economy.db.pool is None:
-            await i.followup.send("Economy unavailable.",ephemeral=True)
+            await i.followup.send("Economy unavailable.",ephemeral=private,allowed_mentions=discord.AllowedMentions.none())
             return
         try:
             async with economy.db.pool.acquire() as c,c.transaction():
@@ -64,10 +64,10 @@ class RPSDuel(commands.Cog):
                     async with c.transaction():
                         body=await action(c)
                 except EconomyError as exc:
-                    body=str(exc)
+                    body=duel_error_message(exc)
         except EconomyError as exc:
-            body=str(exc)
-        await i.followup.send(embed=branded_embed(section="Casino", title="⭐ RPS Duel", description=body),ephemeral=True)
+            body=duel_error_message(exc)
+        await i.followup.send(embed=branded_embed(section="Casino", title="⭐ RPS Duel", description=body),ephemeral=private,allowed_mentions=discord.AllowedMentions.none())
 
     async def find(self,c,i,match):
         row=await c.fetchrow("SELECT * FROM rc_rps_duels WHERE id=$1 AND guild_id=$2 FOR UPDATE",match,i.guild_id)
@@ -143,7 +143,7 @@ class RPSDuel(commands.Cog):
                         await db.payout(c,row["guild_id"],uid,f"rps:{row['id']}:result:{uid}","rps:result",payouts[uid])
                 await c.execute("UPDATE rc_rps_duels SET settled=true,expires=now()+interval '1 day' WHERE id=$1",row["id"])
             return "Move locked. Use /rpsduel result to check the outcome."
-        await self.run(interaction,action)
+        await self.run(interaction,action,private=True)
 
     @duel.command(name="result",description="View the outcome once both players submit")
     async def result(self,interaction:discord.Interaction,match_id:str):

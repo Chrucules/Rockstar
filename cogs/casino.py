@@ -12,10 +12,10 @@ class Casino(commands.Cog):
         self.bot = bot
 
     async def settle(self, interaction, wager, game, outcome):
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer(ephemeral=False)
         economy = self.bot.get_cog("Economy")
         if economy is None or economy.db.pool is None:
-            await interaction.followup.send(embed=error("Economy unavailable."), ephemeral=True)
+            await interaction.followup.send(embed=error("Economy unavailable."), ephemeral=False,allowed_mentions=discord.AllowedMentions.none())
             return
         db = economy.db
         try:
@@ -26,9 +26,9 @@ class Casino(commands.Cog):
                 result, payout = outcome()
                 await db.payout(conn, guild, user, op+":result", game+":result", payout)
         except EconomyError as exc:
-            await interaction.followup.send(embed=error(str(exc)), ephemeral=True)
+            await interaction.followup.send(embed=error(str(exc)), ephemeral=False,allowed_mentions=discord.AllowedMentions.none())
             return
-        await interaction.followup.send(embed=create_embed(game.title(), f"{result}\nWager: {wager:,} RC\nReturn: {payout:,} RC\nNet: {payout-wager:+,} RC"), ephemeral=True)
+        await interaction.followup.send(embed=create_embed(game.title(), f"{result}\nWager: {wager:,} RC\nReturn: {payout:,} RC\nNet: {payout-wager:+,} RC"), ephemeral=False,allowed_mentions=discord.AllowedMentions.none())
 
     @app_commands.command(description="Flip a fair coin for fictional credits")
     @app_commands.guild_only()
@@ -71,7 +71,7 @@ class Casino(commands.Cog):
             bot_move = result.split("chose ")[1].rstrip(".")
             moves = ("rock","paper","scissors")
             diff = (moves.index(choice.value)-moves.index(bot_move))%3
-            await interaction.response.send_message(embed=create_embed("Rock Paper Scissors", result+" "+("Tie!" if diff==0 else "You win!" if diff==1 else "You lose!")), ephemeral=True)
+            await interaction.response.send_message(embed=create_embed("Rock Paper Scissors", result+" "+("Tie!" if diff==0 else "You win!" if diff==1 else "You lose!")), ephemeral=False,allowed_mentions=discord.AllowedMentions.none())
             return
         await self.settle(interaction,wager,"rps",outcome)
 

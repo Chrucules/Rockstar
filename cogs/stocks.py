@@ -71,11 +71,11 @@ class Stocks(commands.Cog):
     async def before_snapshot(self):
         await self.bot.wait_until_ready()
 
-    async def run(self,i,action):
-        await i.response.defer(ephemeral=True)
+    async def run(self,i,action, *, private=False):
+        await i.response.defer(ephemeral=private,thinking=True)
         economy=self.bot.get_cog("Economy")
         if economy is None or economy.db.pool is None:
-            await i.followup.send("Economy unavailable.",ephemeral=True)
+            await i.followup.send("Economy unavailable.",ephemeral=private,allowed_mentions=discord.AllowedMentions.none())
             return
         db=economy.db
         try:
@@ -95,7 +95,7 @@ class Stocks(commands.Cog):
                 body=await action(db,c,i.guild_id,i.user.id,epoch,quotes)
         except EconomyError as exc:
             body=str(exc)
-        await i.followup.send(embed=branded_embed(section="Marketplace", title="⭐ Rockstar Exchange",description=body,color=0xFFD700),ephemeral=True)
+        await i.followup.send(embed=branded_embed(section="Marketplace", title="⭐ Rockstar Exchange",description=body,color=0xFFD700),ephemeral=private,allowed_mentions=discord.AllowedMentions.none())
 
     @app_commands.command(description="View simulated stock prices")
     @app_commands.guild_only()
@@ -214,7 +214,7 @@ class Stocks(commands.Cog):
         async def action(db,c,g,u,e,quotes):
             rows=await c.fetch("SELECT ticker,quantity,price,buy,realized_profit FROM rc_stock_trades WHERE guild_id=$1 AND user_id=$2 ORDER BY created_at DESC LIMIT 15",g,u)
             return "\n".join(f"{'Buy' if r['buy'] else 'Sell'} {r['quantity']:,} {r['ticker']} @ {r['price']:,} RC"+(f" | P/L {r['realized_profit']:+,}" if r["realized_profit"] is not None else "" if r["buy"] else " | P/L unknown") for r in rows) or "No trades yet."
-        await self.run(interaction,action)
+        await self.run(interaction,action,private=True)
 
     @invest.command(name="chart",description="View up to seven days of recorded fictional hourly stock prices")
     @app_commands.choices(ticker=[app_commands.Choice(name=t,value=t) for t in STOCKS])

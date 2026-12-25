@@ -35,11 +35,11 @@ class Cosmetics(commands.Cog):
     def __init__(self, bot):
         self.bot=bot
 
-    async def run(self,i,action):
-        await i.response.defer(ephemeral=True)
+    async def run(self,i,action, *, private=False):
+        await i.response.defer(ephemeral=private)
         economy=self.bot.get_cog("Economy")
         if economy is None or economy.db.pool is None:
-            await i.followup.send("Economy unavailable.",ephemeral=True)
+            await i.followup.send("Economy unavailable.",ephemeral=private,allowed_mentions=discord.AllowedMentions.none())
             return
         db=economy.db
         try:
@@ -57,7 +57,7 @@ class Cosmetics(commands.Cog):
         except discord.HTTPException:
             result="Discord could not update the role. Try again; any purchased unlock is preserved."
         await i.followup.send(embed=branded_embed(section="Marketplace", title="⭐ Rockstar Cosmetics",description=result,color=0xFFD700),
-                               ephemeral=True,allowed_mentions=discord.AllowedMentions.none())
+                               ephemeral=private,allowed_mentions=discord.AllowedMentions.none())
 
     @cosmetic.command(name="configure",description="Server manager: list an existing cosmetic role for RC")
     @app_commands.checks.has_permissions(manage_roles=True,manage_guild=True)
@@ -70,7 +70,7 @@ class Cosmetics(commands.Cog):
             await c.execute("""INSERT INTO rc_cosmetic_roles(guild_id,role_id,price)
                 VALUES($1,$2,$3) ON CONFLICT(guild_id,role_id) DO UPDATE SET price=$3,enabled=TRUE""",g,role.id,price)
             return f"Listed <@&{role.id}> for {price:,} RC. Previous unlocks remain valid."
-        await self.run(interaction,action)
+        await self.run(interaction,action,private=True)
 
     @cosmetic.command(name="disable",description="Server manager: stop selling and equipping a listed role")
     @app_commands.checks.has_permissions(manage_roles=True,manage_guild=True)
@@ -82,7 +82,7 @@ class Cosmetics(commands.Cog):
             if updated is None:
                 raise EconomyError("That role is not listed.")
             return "Role listing disabled. Existing unlocks and already-equipped roles are preserved."
-        await self.run(interaction,action)
+        await self.run(interaction,action,private=True)
 
     @cosmetic.command(name="shop",description="Browse roles and see your purchased unlocks")
     async def shop(self,interaction:discord.Interaction,page:app_commands.Range[int,1,10000]=1):

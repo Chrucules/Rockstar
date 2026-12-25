@@ -66,16 +66,16 @@ class EconomyExtras(commands.Cog):
     @app_commands.command(description="View estimated net worth including owned assets")
     @app_commands.guild_only()
     async def networth(self,interaction:discord.Interaction):
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer(ephemeral=False)
         economy=self.bot.get_cog("Economy")
         if economy is None or economy.db.pool is None:
-            await interaction.followup.send(embed=error("Economy unavailable."),ephemeral=True)
+            await interaction.followup.send(embed=error("Economy unavailable."),ephemeral=False,allowed_mentions=discord.AllowedMentions.none())
             return
         await economy.db.balance(interaction.guild_id,interaction.user.id)
         values=await self.valuation_snapshot(economy.db,interaction.guild_id)
         v=values[interaction.user.id]
         body="\n".join(f"{k}: {n:,} RC" for k,n in v.items())+f"\n\n**Estimated net worth: {sum(v.values()):,} RC**\nBusinesses and items use resale value. Shares use the hourly quote captured before valuation. Active game stakes and uncollected business income are excluded."
-        await interaction.followup.send(embed=create_embed("Net worth",body),ephemeral=True)
+        await interaction.followup.send(embed=create_embed("Net worth",body),ephemeral=False,allowed_mentions=discord.AllowedMentions.none())
 
     async def casino_rows(self,interaction):
         economy=self.bot.get_cog("Economy")
@@ -94,10 +94,10 @@ class EconomyExtras(commands.Cog):
     @app_commands.command(description="View casino credit flows and completed rounds by game")
     @app_commands.guild_only()
     async def gamblestats(self,interaction:discord.Interaction):
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer(ephemeral=False)
         economy=self.bot.get_cog("Economy")
         if economy is None or economy.db.pool is None:
-            await interaction.followup.send(embed=error("Economy unavailable."),ephemeral=True)
+            await interaction.followup.send(embed=error("Economy unavailable."),ephemeral=False,allowed_mentions=discord.AllowedMentions.none())
             return
         async with economy.db.pool.acquire() as c,c.transaction(isolation="repeatable_read",readonly=True):
             flow=await credit_flows(c,interaction.guild_id,interaction.user.id)
@@ -114,15 +114,15 @@ class EconomyExtras(commands.Cog):
                 + (f" · {results['wins']} profit / {results['losses']} loss / {results['even']} even" if results else ""))
         body="\n\n".join(lines) or "No wagered casino activity."
         body+="\n\nCredit flows include active stakes and refunds. Settled results exclude cancelled and free games. Legacy overflow records may be incomplete."
-        await interaction.followup.send(embed=create_embed("Casino statistics",body),ephemeral=True)
+        await interaction.followup.send(embed=create_embed("Casino statistics",body),ephemeral=False,allowed_mentions=discord.AllowedMentions.none())
 
     @app_commands.command(description="View completed casino outcomes and recent settled results")
     @app_commands.guild_only()
     async def casinoresults(self,interaction:discord.Interaction,recent:bool=False):
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer(ephemeral=False)
         economy=self.bot.get_cog("Economy")
         if economy is None or economy.db.pool is None:
-            await interaction.followup.send(embed=error("Economy unavailable."),ephemeral=True)
+            await interaction.followup.send(embed=error("Economy unavailable."),ephemeral=False,allowed_mentions=discord.AllowedMentions.none())
             return
         async with economy.db.pool.acquire() as c,c.transaction(isolation="repeatable_read",readonly=True):
             rows=await settled_stats(c,interaction.guild_id,interaction.user.id)
@@ -140,7 +140,7 @@ class EconomyExtras(commands.Cog):
                 f"{display_game(r['game'])} · {r['stake']:,} wagered · {r['returned']-r['stake']:+,} RC net"+(f" <t:{int(r['ended_at'].timestamp())}:R>" if r["ended_at"] else "")
                 for r in history) or "None recorded.")
         body+="\n\nExcludes refunds, canceled rounds and free games. Legacy overflow records may be incomplete."
-        await interaction.followup.send(embed=create_embed("Settled casino results",body),ephemeral=True)
+        await interaction.followup.send(embed=create_embed("Settled casino results",body),ephemeral=False,allowed_mentions=discord.AllowedMentions.none())
 
     @app_commands.command(description="View recent casino ledger activity")
     @app_commands.guild_only()

@@ -115,10 +115,10 @@ class Blackjack(commands.Cog):
         await self.bot.wait_until_ready()
 
     async def play(self,i,action,wager=0,expected=None,revision=None,source=None):
-        await i.response.defer(ephemeral=True,thinking=source is None)
+        await i.response.defer(ephemeral=False,thinking=source is None)
         economy=self.bot.get_cog("Economy")
         if economy is None or economy.db.pool is None or i.guild_id is None:
-            await i.followup.send("Economy unavailable.",ephemeral=True)
+            await i.followup.send("Economy unavailable.",ephemeral=source is not None,allowed_mentions=discord.AllowedMentions.none())
             return
         db=economy.db
         active=False
@@ -163,17 +163,17 @@ class Blackjack(commands.Cog):
                     active=True
                     body=hand_display(p,d)+f"\n\n**Wager:** {wager:,} RC"
         except EconomyError as exc:
-            await i.followup.send(embed=branded_embed(section="Casino",title="⭐ Blackjack",description=str(exc)),ephemeral=True)
+            await i.followup.send(embed=branded_embed(section="Casino",title="⭐ Blackjack",description=str(exc)),ephemeral=source is not None,allowed_mentions=discord.AllowedMentions.none())
             return
         embed=branded_embed(section="Casino",title="⭐ Blackjack",description=body,color=0xFFD700)
         view=Controls(self,game,i.user.id,state.get("revision",0)) if active else None
         if source is not None:
             # A deferred component update edits the clicked message. None is
             # valid for EDIT (removes controls), not for a webhook SEND.
-            await i.edit_original_response(embed=embed,view=view)
+            await i.edit_original_response(embed=embed,view=view,allowed_mentions=discord.AllowedMentions.none())
             source.stop()
         else:
-            await i.followup.send(embed=embed,ephemeral=True,**({"view":view} if view is not None else {}))
+            await i.followup.send(embed=embed,ephemeral=False,allowed_mentions=discord.AllowedMentions.none(),**({"view":view} if view is not None else {}))
 
     @app_commands.command(description="Start or resume blackjack with Hit and Stand")
     @app_commands.guild_only()

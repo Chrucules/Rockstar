@@ -42,6 +42,11 @@ PostgreSQL (guild-scoped balances, ledger, games, assets, owner state)
   and statistics count both sources. Member payments (/pay) also use the wallet
   first and the bank for any remaining amount. Returns and refunds go to the wallet,
   with overflow retained for `/claimpayouts`.
+- Regular economy, marketplace and casino command results are public in the
+  invoking channel. Owner/admin controls, detailed history/ledger and profile
+  requests, private trade offer lists, personal casino limits/exclusion,
+  secret poker cards/RPS moves, and stock-quote confirmations stay private.
+  Only the game owner can interact with public blackjack/mines controls.
 - `/economyadmin reconcile` reports unexplained ledger differences without
   changing balances.
 - Existing `/lock` and `/unlock` save and restore the original @everyone

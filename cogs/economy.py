@@ -17,15 +17,15 @@ class Economy(commands.Cog):
     async def cog_unload(self):
         await self.db.close()
 
-    async def reply(self, interaction, action, section="Economy"):
+    async def reply(self, interaction, action, section="Economy", *, private=False):
         create_embed, _, error, _ = section_helpers(section)
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer(ephemeral=private)
         try:
             message = await action()
         except EconomyError as exc:
-            await interaction.followup.send(embed=error(str(exc)), ephemeral=True)
+            await interaction.followup.send(embed=error(str(exc)), ephemeral=private,allowed_mentions=discord.AllowedMentions.none())
         else:
-            await interaction.followup.send(embed=create_embed(section, message), ephemeral=True)
+            await interaction.followup.send(embed=create_embed(section, message), ephemeral=private,allowed_mentions=discord.AllowedMentions.none())
 
     @app_commands.command(name="balance", description="View your Rockstar Credits")
     @app_commands.guild_only()
@@ -107,7 +107,7 @@ class Economy(commands.Cog):
             async with self.db.pool.acquire() as conn:
                 rows = await conn.fetch("SELECT kind,wallet_delta,bank_delta FROM rc_ledger WHERE guild_id=$1 AND user_id=$2 ORDER BY created_at DESC LIMIT 15", interaction.guild_id, interaction.user.id)
             return "\n".join(f"{r['kind']}: wallet {r['wallet_delta']:+,}, bank {r['bank_delta']:+,}" for r in rows) or "No transactions yet."
-        await self.reply(interaction, action, section="Banking")
+        await self.reply(interaction, action, section="Banking",private=True)
 
     @app_commands.command(description="Claim pending game payouts into available wallet space")
     @app_commands.guild_only()

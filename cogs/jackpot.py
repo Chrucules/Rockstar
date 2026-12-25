@@ -41,10 +41,10 @@ class Jackpot(commands.Cog):
         await c.execute("UPDATE rc_jackpot_rounds SET settled=TRUE,winner=$2,pot=$3 WHERE id=$1",row["id"],winner,total)
 
     async def run(self,i,action):
-        await i.response.defer(ephemeral=True)
+        await i.response.defer(ephemeral=False)
         economy=self.bot.get_cog("Economy")
         if economy is None or economy.db.pool is None:
-            await i.followup.send("Economy unavailable.",ephemeral=True)
+            await i.followup.send("Economy unavailable.",ephemeral=False,allowed_mentions=discord.AllowedMentions.none())
             return
         db=economy.db
         try:
@@ -61,7 +61,7 @@ class Jackpot(commands.Cog):
                     body=str(exc)
         except EconomyError as exc:
             body=str(exc)
-        await i.followup.send(embed=branded_embed(section="Casino", title="⭐ Jackpot",description=body,color=0xFFD700),ephemeral=True)
+        await i.followup.send(embed=branded_embed(section="Casino", title="⭐ Jackpot",description=body,color=0xFFD700),ephemeral=False,allowed_mentions=discord.AllowedMentions.none())
 
     @jackpot.command(name="join",description="Enter the three-minute jackpot round")
     async def join(self,interaction:discord.Interaction,wager:app_commands.Range[int,1,1000000]):
@@ -98,7 +98,7 @@ class Jackpot(commands.Cog):
 
     @jackpot.command(name="rules",description="View jackpot odds and rules")
     async def rules(self,interaction:discord.Interaction):
-        await interaction.response.send_message("Three-minute rounds. Your chance equals your entry divided by the total pot. Winner receives the entire pot; fewer than two distinct players means refunds. Maximum entry 1,000,000 RC per player per round. Fictional credits only.",ephemeral=True)
+        await interaction.response.send_message("Three-minute rounds. Your chance equals your entry divided by the total pot. Winner receives the entire pot; fewer than two distinct players means refunds. Maximum entry 1,000,000 RC per player per round. Fictional credits only.",ephemeral=False,allowed_mentions=discord.AllowedMentions.none())
 
     async def cog_load(self):
         self.expire.start()

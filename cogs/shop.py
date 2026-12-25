@@ -95,11 +95,11 @@ class Shop(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
 
-    async def run(self, i, action):
-        await i.response.defer(ephemeral=True)
+    async def run(self, i, action, *, private=False):
+        await i.response.defer(ephemeral=private)
         economy = self.bot.get_cog("Economy")
         if economy is None or economy.db.pool is None:
-            await i.followup.send("Economy unavailable.", ephemeral=True)
+            await i.followup.send("Economy unavailable.", ephemeral=private,allowed_mentions=discord.AllowedMentions.none())
             return
         db = economy.db
         try:
@@ -110,7 +110,7 @@ class Shop(commands.Cog):
         except EconomyError as exc:
             result = str(exc)
         await i.followup.send(embed=branded_embed(section="Marketplace", title="⭐ Rockstar Shop", description=result,
-                              color=0xFFD700), ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+                              color=0xFFD700), ephemeral=private, allowed_mentions=discord.AllowedMentions.none())
 
     @app_commands.command(description="Browse fictional luxury items and limited collectibles")
     async def shop(self, interaction: discord.Interaction):
@@ -118,7 +118,7 @@ class Shop(commands.Cog):
         if interaction.guild_id is None:
             limited = "\n".join(f"**{item_label(k)}** — {p:,} RC · Edition of {cap}" for k,(p,cap) in COLLECTIBLES.items())
             await interaction.response.send_message(embed=branded_embed(section="Marketplace", title="⭐ Rockstar Shop",
-                description=regular+"\n\n**Limited editions**\n"+limited,color=0xFFD700),ephemeral=True)
+                description=regular+"\n\n**Limited editions**\n"+limited,color=0xFFD700),ephemeral=False,allowed_mentions=discord.AllowedMentions.none())
             return
         async def action(db,c,g,u):
             rows = await c.fetch("SELECT item,count(*) AS issued FROM rc_collectibles WHERE guild_id=$1 GROUP BY item",g)
@@ -188,7 +188,7 @@ class Shop(commands.Cog):
         text=f"**{item_label(k)}** · {rarity(k)}\nPurchase: {PRICE[k]:,} RC\nResale: {PRICE[k]//2:,} RC"
         if k in COLLECTIBLES:
             text+=f"\nOnly {COLLECTIBLES[k][1]} lifetime serials per server. Selling to the shop permanently retires the serial."
-        await interaction.response.send_message(text,ephemeral=True)
+        await interaction.response.send_message(text,ephemeral=False,allowed_mentions=discord.AllowedMentions.none())
 
     @app_commands.command(description="Gift one fictional item to another member")
     @app_commands.guild_only()
@@ -256,7 +256,7 @@ class Shop(commands.Cog):
                 direction=f"From <@{r['seller']}>" if r["buyer"]==u else f"To <@{r['buyer']}>"
                 lines.append(f"`{r['id']}` · {direction}\n**{item_label(r['item'],r['serial'])}** · {r['price']:,} RC · expires <t:{int(r['expires_at'].timestamp())}:R>")
             return "\n\n".join(lines)+f"\n\nPage {page}"+(" · More offers available" if len(rows)>10 else "")
-        await self.run(interaction,action)
+        await self.run(interaction,action,private=True)
 
     @trade.command(name="accept",description="Confirm the exact item and price of an incoming offer")
     @app_commands.describe(offer_id="Copy the offer ID from /trade offers",

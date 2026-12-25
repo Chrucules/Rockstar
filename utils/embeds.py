@@ -80,3 +80,13 @@ def section_helpers(section):
     def information(message):
         return create("Information", f"ℹ️ {message}")
     return create, ok, fail, information
+
+
+def duel_error_message(exc):
+    """Public multiplayer failures must not expose another player's account controls."""
+    message = str(exc)
+    if (message.startswith(("Insufficient funds for ", "Daily casino wager limit reached for "))
+            or message in ("Outgoing economy transactions are frozen for this account.",
+                           "Your casino self-exclusion is active.")):
+        return "Both players must have enough available credits and be eligible to wager. No wager was placed."
+    return message

@@ -41,10 +41,10 @@ class Mines(commands.Cog):
         self.bot=bot
 
     async def run(self,i,action,expected=None,revision=None,source=None):
-        await i.response.defer(ephemeral=True,thinking=source is None)
+        await i.response.defer(ephemeral=False,thinking=source is None)
         economy=self.bot.get_cog("Economy")
         if economy is None or economy.db.pool is None:
-            await i.followup.send("Economy unavailable.",ephemeral=True)
+            await i.followup.send("Economy unavailable.",ephemeral=source is not None,allowed_mentions=discord.AllowedMentions.none())
             return
         db=economy.db
         view=None
@@ -67,21 +67,21 @@ class Mines(commands.Cog):
                     view=MineBoard(self,u,current["game_id"],current["revealed"])
                     cash_view=CashoutView(self,u,current["game_id"],len(current["revealed"]))
         except EconomyError as exc:
-            await i.followup.send(embed=branded_embed(section="Casino",title="⭐ Mines",description=str(exc)),ephemeral=True)
+            await i.followup.send(embed=branded_embed(section="Casino",title="⭐ Mines",description=str(exc)),ephemeral=source is not None,allowed_mentions=discord.AllowedMentions.none())
             return
         embed=branded_embed(section="Casino",title="⭐ Mines",description=body,color=0xFFD700)
         if source is None:
-            message=await i.followup.send(embed=embed,ephemeral=True,wait=True,**({"view":view} if view is not None else {}))
+            message=await i.followup.send(embed=embed,ephemeral=False,wait=True,allowed_mentions=discord.AllowedMentions.none(),**({"view":view} if view is not None else {}))
             if view is not None:
                 view.message=message
-                cash_view.message=await i.followup.send("Collect your current return:",view=cash_view,ephemeral=True,wait=True)
+                cash_view.message=await i.followup.send("Collect your current return:",view=cash_view,ephemeral=False,wait=True,allowed_mentions=discord.AllowedMentions.none())
                 view.partner=cash_view
                 cash_view.partner=view
             return
         partner=source.partner
         # Keep the 25-tile grid and separate cashout button in sync. Edit
         # the clicked message via its new interaction token.
-        message=await i.edit_original_response(embed=embed,content=None,view=view)
+        message=await i.edit_original_response(embed=embed,content=None,view=view,allowed_mentions=discord.AllowedMentions.none())
         source.stop()
         if view is None:
             # Terminal result, including mine hit or cashout.
@@ -104,7 +104,7 @@ class Mines(commands.Cog):
                 except discord.HTTPException:
                     pass
         if cash_view.message is None:
-            cash_view.message=await i.followup.send("Collect your current return:",view=cash_view,ephemeral=True,wait=True)
+            cash_view.message=await i.followup.send("Collect your current return:",view=cash_view,ephemeral=False,wait=True,allowed_mentions=discord.AllowedMentions.none())
         view.partner=cash_view
         cash_view.partner=view
 

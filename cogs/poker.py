@@ -62,11 +62,11 @@ class Poker(commands.Cog):
     async def before_expire(self):
         await self.bot.wait_until_ready()
 
-    async def run(self,i,action):
-        await i.response.defer(ephemeral=True)
+    async def run(self,i,action, *, private=False):
+        await i.response.defer(ephemeral=private)
         economy=self.bot.get_cog("Economy")
         if economy is None or economy.db.pool is None:
-            await i.followup.send("Economy unavailable.",ephemeral=True)
+            await i.followup.send("Economy unavailable.",ephemeral=private,allowed_mentions=discord.AllowedMentions.none())
             return
         db=economy.db
         try:
@@ -75,7 +75,7 @@ class Poker(commands.Cog):
                 body=await action(db,c,i.guild_id,i.user.id)
         except EconomyError as exc:
             body=str(exc)
-        await i.followup.send(embed=branded_embed(section="Casino", title="⭐ Poker",description=body,color=0xFFD700),ephemeral=True)
+        await i.followup.send(embed=branded_embed(section="Casino", title="⭐ Poker",description=body,color=0xFFD700),ephemeral=private,allowed_mentions=discord.AllowedMentions.none())
 
     async def seat(self,db,c,g,u,table,op):
         if await c.fetchval("SELECT 1 FROM rc_poker_seats WHERE guild_id=$1 AND user_id=$2",g,u):
@@ -166,7 +166,7 @@ class Poker(commands.Cog):
         async def action(db,c,g,u):
             row,state=await self.active_hand(c,g,u)
             return "Your cards: "+ " ".join(card_name(x) for x in state["hole"][str(u)])
-        await self.run(interaction,action)
+        await self.run(interaction,action,private=True)
 
     @poker.command(name="board",description="View the current poker hand and turn")
     async def board(self,interaction:discord.Interaction):
@@ -281,7 +281,7 @@ class Poker(commands.Cog):
 
     @poker.command(name="rules",description="Read poker rules and betting instructions")
     async def rules(self,interaction:discord.Interaction):
-        await interaction.response.send_message("Texas Hold'em: 2–6 players, two private cards, five community cards. Best five cards win. Blinds are based on buy-in. Use /poker act to fold, check, call, raise or go all-in. Raise amount is the total additional chips you commit, including the call. Short all-ins may not reopen betting. Turns expire after 90 seconds. Split and side pots are supported. Each table closes after one hand and remaining chips return to wallets. Fictional RC only.",ephemeral=True)
+        await interaction.response.send_message("Texas Hold'em: 2–6 players, two private cards, five community cards. Best five cards win. Blinds are based on buy-in. Use /poker act to fold, check, call, raise or go all-in. Raise amount is the total additional chips you commit, including the call. Short all-ins may not reopen betting. Turns expire after 90 seconds. Split and side pots are supported. Each table closes after one hand and remaining chips return to wallets. Fictional RC only.",ephemeral=False,allowed_mentions=discord.AllowedMentions.none())
 
     @poker.command(name="stats",description="View your completed poker hand statistics")
     async def stats(self,interaction:discord.Interaction):

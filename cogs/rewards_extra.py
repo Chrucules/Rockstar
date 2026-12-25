@@ -11,17 +11,17 @@ class RewardsExtra(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
 
-    async def run(self, interaction, action):
-        await interaction.response.defer(ephemeral=True)
+    async def run(self, interaction, action, *, private=False):
+        await interaction.response.defer(ephemeral=private)
         economy = self.bot.get_cog("Economy")
         if economy is None or economy.db.pool is None:
-            await interaction.followup.send("Economy unavailable.", ephemeral=True)
+            await interaction.followup.send("Economy unavailable.", ephemeral=private,allowed_mentions=discord.AllowedMentions.none())
             return
         try:
             result = await action(economy.db)
         except EconomyError as exc:
             result = str(exc)
-        await interaction.followup.send(embed=branded_embed(section="Economy", title="⭐ Rockstar Economy", description=result, color=0xFFD700), ephemeral=True)
+        await interaction.followup.send(embed=branded_embed(section="Economy", title="⭐ Rockstar Economy", description=result, color=0xFFD700), ephemeral=private,allowed_mentions=discord.AllowedMentions.none())
 
     @app_commands.command(description="Attempt a fictional risky mission")
     @app_commands.guild_only()
@@ -143,7 +143,7 @@ class RewardsExtra(commands.Cog):
                 f"\n**Achievements ({len(badges)}/{len(BADGES)})**",
                 ", ".join(key.title() for key in BADGES if key in badges) or "None unlocked yet."]
             return "\n".join(lines)
-        await self.run(interaction,action)
+        await self.run(interaction,action,private=True)
 
 async def setup(bot):
     await bot.add_cog(RewardsExtra(bot))

@@ -1,6 +1,6 @@
 import secrets
 import discord
-from utils.embeds import branded_embed
+from utils.embeds import branded_embed, duel_error_message
 from discord import app_commands
 from discord.ext import commands
 from utils.database import EconomyError
@@ -11,10 +11,10 @@ class CoinflipDuel(commands.Cog):
         self.bot=bot
 
     async def run(self,i,action):
-        await i.response.defer(ephemeral=True)
+        await i.response.defer(ephemeral=False)
         economy=self.bot.get_cog("Economy")
         if economy is None or economy.db.pool is None:
-            await i.followup.send("Economy unavailable.",ephemeral=True)
+            await i.followup.send("Economy unavailable.",ephemeral=False,allowed_mentions=discord.AllowedMentions.none())
             return
         db=economy.db
         try:
@@ -31,10 +31,10 @@ class CoinflipDuel(commands.Cog):
                     async with c.transaction():
                         body=await action(db,c,i.guild_id,i.user.id)
                 except EconomyError as exc:
-                    body=str(exc)
+                    body=duel_error_message(exc)
         except EconomyError as exc:
-            body=str(exc)
-        await i.followup.send(embed=branded_embed(section="Casino", title="⭐ Coinflip Duel",description=body,color=0xFFD700),ephemeral=True)
+            body=duel_error_message(exc)
+        await i.followup.send(embed=branded_embed(section="Casino", title="⭐ Coinflip Duel",description=body,color=0xFFD700),ephemeral=False,allowed_mentions=discord.AllowedMentions.none())
 
     @coinflipduel.command(name="challenge",description="Offer an equal-wager coinflip to another player")
     async def challenge(self,interaction:discord.Interaction,opponent:discord.Member,wager:app_commands.Range[int,1,1000000]):

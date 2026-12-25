@@ -150,6 +150,7 @@ class FoundationTests(unittest.IsolatedAsyncioTestCase):
         recipient=SimpleNamespace(id=20,bot=False,mention="<@20>")
         i=self.interaction(10)
         await cog.pay.callback(cog,i,recipient,200)
+        self.assert_visibility(i,private=False)
         body=i.followup.send.call_args.kwargs["embed"].description
         self.assertIn("Transferred **200 RC**",body)
         self.assertIn("wallet first, then bank",body)
@@ -160,6 +161,126 @@ class FoundationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Wallet: 0 RC | Bank: 800 RC",body)
         self.assertIn("Shortfall: 100 RC",body)
         self.assertEqual(await self.db.balance(1,20),{"wallet":1200,"bank":0})
+
+    def assert_visibility(self,i,*,private):
+        # Discord fixes first-followup visibility from a deferred acknowledgement,
+        # so both must agree; checking only followup.send is not sufficient.
+        self.assertIs(i.response.defer.call_args.kwargs.get("ephemeral",False),private)
+        self.assertIs(i.followup.send.call_args.kwargs.get("ephemeral",False),private)
+        if not private:
+            mentions=i.followup.send.call_args.kwargs.get("allowed_mentions")
+            self.assertIsNotNone(mentions)
+            self.assertFalse(mentions.everyone)
+            self.assertFalse(mentions.roles)
+            self.assertFalse(mentions.users)
+
+    async def test_regular_economy_commands_are_public_but_private_history_stays_private(self):
+        from cogs.economy import Economy
+        from cogs.economy_extras import EconomyExtras
+        from cogs.rewards_extra import RewardsExtra
+        from cogs.achievements import Achievements
+        from cogs.businesses import Businesses
+        from cogs.casino import Casino
+        from cogs.casino_controls import CasinoControls
+        from cogs.jackpot import Jackpot
+        from cogs.shop import Shop
+        from cogs.stocks import Stocks
+        from discord import app_commands
+        economy=Economy(self.bot)
+        economy.db=self.db
+        extra=EconomyExtras(self.bot)
+        rewards=RewardsExtra(self.bot)
+        achievements=Achievements(self.bot)
+        business=Businesses(self.bot)
+        casino=Casino(self.bot)
+        controls=CasinoControls(self.bot)
+        jackpot=Jackpot(self.bot)
+        shop=Shop(self.bot)
+        stocks=Stocks(self.bot)
+        cases=[
+            (economy,economy.balance,(),False),
+            (economy,economy.daily,(),False),
+            (economy,economy.weekly,(),False),
+            (economy,economy.work,(),False),
+            (economy,economy.beg,(),False),
+            (economy,economy.deposit,(100,),False),
+            (economy,economy.withdraw,(50,),False),
+            (economy,economy.claimpayouts,(),False),
+            (economy,economy.history,(),True),
+            (extra,extra.leaderboard,(),False),
+            (extra,extra.networth,(),False),
+            (extra,extra.gamblestats,(),False),
+            (extra,extra.casinoresults,(False,),False),
+            (extra,extra.gamehistory,(),True),
+            (rewards,rewards.quests,(False,),False),
+            (rewards,rewards.profile,(),True),
+            (achievements,achievements.achievements,(),False),
+            (business,business.owned,(),False),
+            (casino,casino.dice,(10,1),False),
+            (controls,controls.dashboard,(),False),
+            (controls,controls.limits,(None,),True),
+            (jackpot,jackpot.join,(50,),False),
+            (shop,shop.shop,(),False),
+            (shop,shop.inventory,(1,),False),
+            (shop,shop.trade_offers,(1,),True),
+            (stocks,stocks.market,(),False),
+            (stocks,stocks.history,(),True),
+        ]
+        for cog,command,args,private in cases:
+            with self.subTest(command=command.qualified_name):
+                i=self.component_interaction(10)
+                i.user.display_name="Player"
+                await command.callback(cog,i,*args)
+                self.assert_visibility(i,private=private)
+
+    async def test_public_poker_board_and_duels_do_not_reveal_private_choices(self):
+        from cogs.poker import Poker
+        from cogs.rps_duel import RPSDuel
+        from cogs.coinflip_duel import CoinflipDuel
+        from discord import app_commands
+        poker=Poker(self.bot)
+        host=self.interaction(10)
+        await poker.create.callback(poker,host,100)
+        self.assert_visibility(host,private=False)
+        await poker.join.callback(poker,self.interaction(20),str(host.id))
+        await poker.start.callback(poker,self.interaction(10))
+        private_cards=self.interaction(10)
+        await poker.cards.callback(poker,private_cards)
+        self.assert_visibility(private_cards,private=True)
+        self.assertIn("Your cards:",private_cards.followup.send.call_args.kwargs["embed"].description)
+        board=self.interaction(20)
+        await poker.board.callback(poker,board)
+        self.assert_visibility(board,private=False)
+        self.assertNotIn("Your cards:",board.followup.send.call_args.kwargs["embed"].description)
+        duel=RPSDuel(self.bot)
+        other=SimpleNamespace(id=40,bot=False,display_name="Opponent",mention="<@40>")
+        challenge=self.interaction(30)
+        await duel.challenge.callback(duel,challenge,other,100)
+        self.assert_visibility(challenge,private=False)
+        await duel.accept.callback(duel,self.interaction(40),str(challenge.id))
+        move=self.interaction(30)
+        await duel.move.callback(duel,move,str(challenge.id),app_commands.Choice(name="rock",value="rock"))
+        self.assert_visibility(move,private=True)
+        result=self.interaction(40)
+        await duel.result.callback(duel,result,str(challenge.id))
+        self.assert_visibility(result,private=False)
+        self.assertEqual(result.followup.send.call_args.kwargs["embed"].description,"Waiting for both moves.")
+        # A public multiplayer failure must not expose the other player's
+        # balance, daily limit, or private account controls.
+        flip=CoinflipDuel(self.bot)
+        rejected_challenge=self.interaction(30)
+        await flip.challenge.callback(flip,rejected_challenge,other,900)
+        await self.db.move(1,30,"bank-test",900,True)
+        async with self.db.pool.acquire() as c,c.transaction():
+            await self.db.change(c,1,30,"reduce-test","owner:remove",0,-100)
+        reject=self.interaction(40)
+        await flip.accept.callback(flip,reject,str(rejected_challenge.id))
+        self.assert_visibility(reject,private=False)
+        message=reject.followup.send.call_args.kwargs["embed"].description
+        self.assertIn("Both players must have enough",message)
+        self.assertNotIn("Wallet:",message)
+        self.assertNotIn("Bank:",message)
+        self.assertNotIn("Shortfall:",message)
 
     async def test_legacy_opening_reconciliation_is_non_destructive(self):
         from utils.reconciliation import account_reconciliation
@@ -468,6 +589,7 @@ class FoundationTests(unittest.IsolatedAsyncioTestCase):
         # Player 10+2, dealer 10+7; hit 8 -> 20; stand wins.
         with patch("cogs.blackjack.deck",return_value=[8,7,10,2,10]):
             await cog.blackjack.callback(cog,start,100)
+        self.assert_visibility(start,private=False)
         initial=start.followup.send.call_args.kwargs["embed"].description
         self.assertIn("**Your total: 12**",initial)
         self.assertIn("**Dealer cards:** 10 · ?",initial)
@@ -476,15 +598,17 @@ class FoundationTests(unittest.IsolatedAsyncioTestCase):
         hit=next(b for b in view.children if b.label=="Hit")
         wrong=self.component_interaction(20)
         self.assertFalse(await view.interaction_check(wrong))
+        self.assertTrue(wrong.response.send_message.call_args.kwargs["ephemeral"])
         pressed=self.component_interaction(10)
         await hit.callback(pressed)
-        pressed.response.defer.assert_awaited_once_with(ephemeral=True,thinking=False)
+        pressed.response.defer.assert_awaited_once_with(ephemeral=False,thinking=False)
         new_view=pressed.edit_original_response.call_args.kwargs["view"]
         self.assertIn("**Your total: 20**",pressed.edit_original_response.call_args.kwargs["embed"].description)
         self.assertTrue(view.is_finished())
         stale=self.component_interaction(10)
         await hit.callback(stale)
         self.assertIn("outdated",stale.followup.send.call_args.kwargs["embed"].description)
+        self.assertTrue(stale.followup.send.call_args.kwargs["ephemeral"])
         stale.edit_original_response.assert_not_awaited()
         stand=self.component_interaction(10)
         await next(b for b in new_view.children if b.label=="Stand").callback(stand)
@@ -519,6 +643,8 @@ class FoundationTests(unittest.IsolatedAsyncioTestCase):
         cog=Mines(self.bot)
         start=self.component_interaction(10)
         await cog.start.callback(cog,start,100,1)
+        start.response.defer.assert_awaited_once_with(ephemeral=False,thinking=True)
+        self.assertTrue(all(call.kwargs["ephemeral"] is False for call in start.followup.send.call_args_list))
         board,cash=[call.kwargs["view"] for call in start.followup.send.call_args_list]
         self.assertEqual(len(board.children),25)
         async with self.db.pool.acquire() as c:
@@ -526,7 +652,7 @@ class FoundationTests(unittest.IsolatedAsyncioTestCase):
         old_cash_message=cash.message
         other=self.component_interaction(20)
         await board.children[0].callback(other)
-        other.response.send_message.assert_awaited_once()
+        other.response.send_message.assert_awaited_once_with("Not your game.",ephemeral=True)
         reveal=self.component_interaction(10)
         await board.children[0].callback(reveal)
         refreshed=reveal.edit_original_response.call_args.kwargs["view"]
@@ -537,6 +663,7 @@ class FoundationTests(unittest.IsolatedAsyncioTestCase):
         stale=self.component_interaction(10)
         await cash.children[0].callback(stale)
         self.assertIn("Outdated",stale.followup.send.call_args.kwargs["embed"].description)
+        self.assertTrue(stale.followup.send.call_args.kwargs["ephemeral"])
         cashout=self.component_interaction(10)
         await refreshed.partner.children[0].callback(cashout)
         self.assertIsNone(cashout.edit_original_response.call_args.kwargs["view"])
