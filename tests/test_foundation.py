@@ -406,7 +406,7 @@ class FoundationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(any(isinstance(v,GiveawayView) and v.is_persistent() for v in bot.persistent_views))
                 self.assertIsNotNone(bot.get_cog("Economy").db.pool)
                 # /afk was added to the deployed branch without updating this baseline.
-                self.assertEqual(len(bot.tree.get_commands()),99)
+                self.assertEqual(len(bot.tree.get_commands()),100)
                 for name in ("afk","blackjack","pay"):
                     self.assertIsNotNone(bot.tree.get_command(name))
                 self.assertIsNone(bot.tree.get_command("antiraid"))

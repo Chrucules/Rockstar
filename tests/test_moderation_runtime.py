@@ -1,7 +1,7 @@
 import os
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock,patch
+from unittest.mock import AsyncMock,MagicMock,patch
 import config
 import discord
 from utils.permissions import can_target
@@ -94,6 +94,95 @@ class ModerationRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(Moderation.role_error(guild, moderator, roles[3]))
         for role in (roles[0], roles[4], roles[5], roles[6]):
             self.assertIsNotNone(Moderation.role_error(guild, moderator, role))
+        self.assertIsNone(Moderation.role_error(guild, moderator, roles[6], removing=True))
+        for role in (roles[0], roles[4], roles[5]):
+            self.assertIsNotNone(Moderation.role_error(guild, moderator, role, removing=True))
+
+    async def test_removerole_only_removes_lower_roles_from_lower_members(self):
+        from cogs.moderation import Moderation
+
+        class Role:
+            def __init__(self, id, name, rank, *, managed=False, default=False):
+                self.id,self.name,self.rank=id,name,rank
+                self.managed,self.default=managed,default
+                self.permissions=discord.Permissions(ban_members=True)
+                self.mention=f"<@&{id}>"
+            def is_default(self):
+                return self.default
+            def __ge__(self, other):
+                return self.rank>=other
+
+        low=Role(21,"Trusted Member",1)
+        equal=Role(22,"Same Rank",5)
+        high=Role(23,"High Rank",9)
+        managed=Role(24,"Integration",2,managed=True)
+        everyone=Role(25,"@everyone",0,default=True)
+        roles=[low,equal,high,managed,everyone]
+        perms=discord.Permissions(manage_roles=True)
+        guild=SimpleNamespace(id=1,owner_id=90,roles=roles,
+            me=SimpleNamespace(top_role=8,guild_permissions=perms),
+            get_role=lambda rid:next((r for r in roles if r.id==rid),None))
+        moderator=MagicMock(spec=discord.Member)
+        moderator.id=10
+        moderator.top_role=5
+        moderator.guild=guild
+        moderator.guild_permissions=perms
+        user=SimpleNamespace(id=20,top_role=2,guild=guild,mention="<@20>",roles=[low],
+                             remove_roles=AsyncMock(),add_roles=AsyncMock())
+        cog=Moderation(SimpleNamespace())
+        def interaction():
+            return SimpleNamespace(guild=guild,user=moderator,response=SimpleNamespace(send_message=AsyncMock()))
+        self.assertTrue(cog.removerole.default_permissions.manage_roles)
+        allowed=interaction()
+        await cog.removerole.callback(cog,allowed,user,"trusted")
+        user.remove_roles.assert_awaited_once()
+        self.assertIs(user.remove_roles.await_args.args[0],low)
+        self.assertIn("/removerole",user.remove_roles.await_args.kwargs["reason"])
+        self.assertIn("Removed",allowed.response.send_message.call_args.kwargs["embed"].description)
+        self.assertEqual([choice.value for choice in cog.role_choices(allowed,"",removing=True)],[str(low.id)])
+        user.remove_roles.reset_mock()
+
+        # A role not held by the member must never be granted, even when valid.
+        user.roles=[]
+        missing=interaction()
+        await cog.removerole.callback(cog,missing,user,"trusted")
+        self.assertIn("does not have",missing.response.send_message.call_args.kwargs["embed"].description)
+        user.roles=[low,equal,high,managed,everyone]
+        for role in (equal,high,managed,everyone):
+            denied=interaction()
+            await cog.removerole.callback(cog,denied,user,str(role.id))
+            self.assertTrue(denied.response.send_message.call_args.kwargs["ephemeral"])
+        for rank in (5,6,8,9):
+            user.top_role=rank
+            await cog.removerole.callback(cog,interaction(),user,"trusted")
+        user.top_role=2
+        for protected in (guild.owner_id,config.OWNER_ID,moderator.id):
+            user.id=protected
+            await cog.removerole.callback(cog,interaction(),user,"trusted")
+        user.id=20
+        moderator.guild_permissions=discord.Permissions.none()
+        await cog.removerole.callback(cog,interaction(),user,"trusted")
+        moderator.guild_permissions=perms
+        guild.me.guild_permissions=discord.Permissions.none()
+        await cog.removerole.callback(cog,interaction(),user,"trusted")
+        user.remove_roles.assert_not_awaited()
+        user.add_roles.assert_not_awaited()
+
+        guild.me.guild_permissions=perms
+        user.remove_roles.side_effect=discord.Forbidden(SimpleNamespace(status=403,reason="Forbidden"),"test")
+        refused=interaction()
+        await cog.removerole.callback(cog,refused,user,"trusted")
+        self.assertIn("Discord denied",refused.response.send_message.call_args.kwargs["embed"].description)
+
+        # The existing /role command must still toggle ordinary roles.
+        user.remove_roles.reset_mock(side_effect=True)
+        low.permissions=discord.Permissions.none()
+        user.roles=[]
+        await cog.role.callback(cog,interaction(),user,"trusted")
+        user.add_roles.assert_awaited_once()
+        user.roles=[low]
+        await cog.role.callback(cog,interaction(),user,"trusted")
+        user.remove_roles.assert_awaited_once()
 
     async def test_hidden_phrase_filter(self):
         from cogs.moderation import Moderation

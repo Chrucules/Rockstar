@@ -53,6 +53,10 @@ PostgreSQL (guild-scoped balances, ledger, games, assets, owner state)
   send-message permission in PostgreSQL, including inherited permissions.
   Legacy locks that have no saved snapshot retain the old explicit-unlock
   behavior.
+- `/removerole user role` removes an existing role without toggling or assigning
+  it. Both the moderator and Rockstar need Manage Roles, and both the target's
+  highest role and selected role must rank below theirs. Partial names, role IDs
+  and autocomplete are supported; managed roles and protected owners are excluded.
 - The existing `/safety` command saves its recovery snapshot in PostgreSQL
   before modifying Discord. Failed restoration preserves the backup for retry.
 - `/ragebait` saves a guild-scoped moderation session and original server

@@ -246,9 +246,9 @@ class Moderation(commands.Cog):
                               interaction.id, action)
 
     @staticmethod
-    def role_error(guild, moderator, role):
+    def role_error(guild, moderator, role, *, removing=False):
         if role.is_default() or role.managed:
-            return "That role cannot be assigned manually."
+            return f"That role cannot be {'removed' if removing else 'assigned'} manually."
         if not moderator.guild_permissions.manage_roles:
             return "You need the Manage Roles permission."
         me = guild.me
@@ -256,9 +256,9 @@ class Moderation(commands.Cog):
             return "I need the Manage Roles permission."
         if role >= me.top_role:
             return "That role is equal to or higher than my highest role."
-        if moderator.id != guild.owner_id and role >= moderator.top_role:
+        if (removing or moderator.id != guild.owner_id) and role >= moderator.top_role:
             return "That role is equal to or higher than your highest role."
-        if (not moderator.guild_permissions.administrator
+        if (not removing and not moderator.guild_permissions.administrator
                 and role.permissions.value & ~moderator.guild_permissions.value):
             return "You cannot assign a role with permissions you do not have."
         return None
@@ -297,6 +297,19 @@ class Moderation(commands.Cog):
         user: discord.Member,
         role: str
     ):
+        await self.change_member_role(interaction, user, role)
+
+    @discord.app_commands.command(
+        name="removerole",
+        description="Remove a role from a lower-ranked member (search by partial name)"
+    )
+    @discord.app_commands.guild_only()
+    @discord.app_commands.default_permissions(manage_roles=True)
+    @discord.app_commands.describe(user="Lower-ranked member to update", role="Type part of the role name")
+    async def removerole(self, interaction: discord.Interaction, user: discord.Member, role: str):
+        await self.change_member_role(interaction, user, role, remove_only=True)
+
+    async def change_member_role(self, interaction, user, role, *, remove_only=False):
         guild = interaction.guild
         moderator = interaction.user
         if guild is None or not isinstance(moderator, discord.Member):
@@ -320,14 +333,20 @@ class Moderation(commands.Cog):
 
         selected_role, msg = self.resolve_role(guild, role)
         if msg is None:
-            msg = self.role_error(guild, moderator, selected_role)
+            msg = self.role_error(guild, moderator, selected_role, removing=remove_only)
         if msg:
             await interaction.response.send_message(embed=error(msg), ephemeral=True)
             return
 
         removing = selected_role in user.roles
+        if remove_only and not removing:
+            await interaction.response.send_message(
+                embed=error("That member does not have the selected role."), ephemeral=True
+            )
+            return
+        command_name = "/removerole" if remove_only else "/role"
         action = "Removed" if removing else "Added"
-        reason = f"Rockstar /role: {action} by {moderator} ({moderator.id})"
+        reason = f"Rockstar {command_name}: {action} by {moderator} ({moderator.id})"
         try:
             if removing:
                 await user.remove_roles(selected_role, reason=reason)
@@ -347,10 +366,10 @@ class Moderation(commands.Cog):
             return
 
         if dangerous(selected_role.permissions):
-            self.report_protected_action(interaction, "Rockstar /role")
+            self.report_protected_action(interaction, f"Rockstar {command_name}")
         logging.getLogger(__name__).info(
-            "/role guild=%s moderator=%s target=%s action=%s role=%s",
-            guild.id, moderator.id, user.id, action, selected_role.id
+            "%s guild=%s moderator=%s target=%s action=%s role=%s",
+            command_name, guild.id, moderator.id, user.id, action, selected_role.id
         )
         description = (
             f"{action} {selected_role.mention} {'from' if removing else 'to'} "
@@ -364,6 +383,13 @@ class Moderation(commands.Cog):
 
     @role.autocomplete("role")
     async def role_autocomplete(self, interaction: discord.Interaction, current: str):
+        return self.role_choices(interaction, current)
+
+    @removerole.autocomplete("role")
+    async def removerole_autocomplete(self, interaction: discord.Interaction, current: str):
+        return self.role_choices(interaction, current, removing=True)
+
+    def role_choices(self, interaction, current, *, removing=False):
         guild = interaction.guild
         moderator = interaction.user
         if guild is None or not isinstance(moderator, discord.Member):
@@ -372,7 +398,7 @@ class Moderation(commands.Cog):
         matches = [
             role for role in guild.roles
             if (query in role.name.casefold() or query == str(role.id))
-            and self.role_error(guild, moderator, role) is None
+            and self.role_error(guild, moderator, role, removing=removing) is None
         ]
         matches.sort(key=lambda role: (
             role.name.casefold() != query,
