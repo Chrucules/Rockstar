@@ -49,6 +49,59 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(view.render().description)
         print(f"Offline registration: {len(names)} top-level commands/groups, {len(cogs)} cogs")
 
+    async def test_terminal_help_home_category_pagination_and_access(self):
+        from unittest.mock import AsyncMock,PropertyMock,patch
+        from config import EMBED_COLOR,FOOTER_TEXT
+        categories={"Moderation":("🛡️",[(f"command{i:02d}","Description") for i in range(12)]),
+                    "Utility":("🛠️",[("help","Browse commands")])}
+        view=HelpView(10,categories)
+        self.addCleanup(view.stop)
+        home=view.render()
+        self.assertEqual(home.title,"⭐ ROCKSTAR // SYSTEM")
+        self.assertEqual(home.color.value,EMBED_COLOR)
+        self.assertIn("```ansi",home.description)
+        self.assertIn("SECURITY",home.description)
+        self.assertIn("UTILITIES",home.description)
+        self.assertIn("STANDARD",home.description)
+        self.assertNotIn("ADMINISTRATION",home.description)
+        self.assertIn(FOOTER_TEXT,home.footer.text)
+        self.assertTrue(view.previous.disabled and view.next.disabled and view.home.disabled)
+        self.assertFalse(any(o.default for o in view.menu.options))
+        self.assertEqual([o.label for o in view.menu.options],["Security","Utilities"])
+        i=SimpleNamespace(user=SimpleNamespace(id=10),response=SimpleNamespace(edit_message=AsyncMock(),send_message=AsyncMock()))
+        self.assertTrue(await view.interaction_check(i))
+        with patch.object(discord.ui.Select,"values",new_callable=PropertyMock,return_value=["Moderation"]):
+            await view.choose(i)
+        category=i.response.edit_message.call_args.kwargs["embed"]
+        self.assertEqual(category.title,"⭐ ROCKSTAR // SECURITY")
+        self.assertIn("01/02",category.description)
+        self.assertIn("/command00",category.description)
+        self.assertNotIn("/command09",category.description)
+        self.assertTrue(view.previous.disabled)
+        self.assertFalse(view.home.disabled or view.next.disabled)
+        self.assertTrue(view.menu.options[0].default)
+        await view.next_page(i)
+        second=i.response.edit_message.call_args.kwargs["embed"]
+        self.assertIn("02/02",second.description)
+        self.assertIn("/command09",second.description)
+        self.assertTrue(view.next.disabled)
+        await view.prev_page(i)
+        self.assertEqual(view.page,0)
+        await view.go_home(i)
+        self.assertIsNone(view.category)
+        self.assertTrue(view.home.disabled)
+        i.user.id=11
+        self.assertFalse(await view.interaction_check(i))
+        i.response.send_message.assert_awaited_once()
+        view.message=SimpleNamespace(edit=AsyncMock())
+        await view.on_timeout()
+        self.assertTrue(all(child.disabled for child in view.children))
+        view.message.edit.assert_awaited_once_with(view=view)
+        private=HelpView(10,{**categories,"Owner":("👑",[("eval","Owner command")])})
+        self.addCleanup(private.stop)
+        self.assertIn("ADMINISTRATION",private.render().description)
+        self.assertIn("OWNER",private.render().description)
+
     async def test_snipe_cache_is_channel_scoped_and_bounded(self):
         cog=Moderation(None)
         cog.remember(cog.deleted_messages,(1,99),("author","old"))

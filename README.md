@@ -17,7 +17,11 @@ real money, purchasable currency, or redeemable for anything of monetary value.
 | Existing server tools | Moderation, autorole, welcome/leave, utilities, owner controls, safety backup/restore, eval, help |
 | Owner economy controls | Balance adjustments, account inspection, freeze, maintenance, game cancellation and read-only reconciliation |
 
-The interactive `/help` catalog is generated from loaded slash commands.
+The interactive `/help` opens a gold-accented terminal dashboard with live
+command counts, a module selector, paginated command descriptions and a Home
+button. The catalog is generated from loaded slash commands; owner commands
+remain hidden from other members. The terminal uses Discord's code-block and
+ANSI styling, so its background follows the viewer's Discord theme.
 The current release registers commands across loaded cogs; command groups contain additional subcommands. No
 roulette, crash, baccarat, XP leveling, or ticket system is included.
 

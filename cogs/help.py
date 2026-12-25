@@ -5,15 +5,29 @@ from config import EMBED_COLOR, FOOTER_TEXT, OWNER_ID
 
 CATEGORIES = (
     ("Moderation", ("Moderation",),"🛡️"),
-    ("Utility", ("Utility","Welcome","Help"),"🛠️"),
     ("Economy", ("Economy","EconomyExtras","RewardsExtra","Achievements"),"💰"),
     ("Casino", ("Casino","Blackjack","Mines","Poker","Jackpot","RPSDuel","CoinflipDuel","CasinoControls"),"🎲"),
     ("Assets", ("Businesses","Stocks","Shop","Cosmetics"),"💎"),
     ("Entertainment", ("Entertainment","FunGames"),"🎮"),
+    ("Utility", ("Utility","Welcome","Help"),"🛠️"),
     ("Giveaways", ("Giveaways",),"🎉"),
     ("Owner", ("Owner","Eval","EconomyAdmin"),"👑"),
 )
 PAGE_SIZE=9
+MODULE_LABELS={"Moderation":"Security","Utility":"Utilities","Assets":"Marketplace","Owner":"Administration"}
+
+
+def module_label(category):
+    return MODULE_LABELS.get(category,category)
+
+
+def gold(text):
+    # Discord's ANSI yellow is the terminal equivalent of the gold embed accent.
+    return f"\x1b[1;33m{text}\x1b[0m"
+
+
+def terminal(lines):
+    return "```ansi\n"+"\n".join(lines)+"\n```"
 
 def flatten(command):
     if isinstance(command,discord.app_commands.Group):
@@ -53,19 +67,22 @@ class HelpView(discord.ui.View):
         super().__init__(timeout=180)
         self.user_id=user_id
         self.categories=categories
-        self.category=next(iter(categories))
+        self.category=None
         self.page=0
         self.message=None
-        self.menu=discord.ui.Select(placeholder="Choose a command category",
-            options=[discord.SelectOption(label=k,value=k,emoji=emoji,description=f"{len(entries)} commands",
-                                          default=k==self.category) for k,(emoji,entries) in categories.items()])
+        self.menu=discord.ui.Select(placeholder="SELECT MODULE",
+            options=[discord.SelectOption(label=module_label(k),value=k,emoji=emoji,description=f"{len(entries)} commands")
+                     for k,(emoji,entries) in categories.items()])
         self.menu.callback=self.choose
         self.add_item(self.menu)
-        self.previous=discord.ui.Button(label="Previous",style=discord.ButtonStyle.secondary)
-        self.next=discord.ui.Button(label="Next",style=discord.ButtonStyle.secondary)
+        self.previous=discord.ui.Button(label="‹ PREV",style=discord.ButtonStyle.secondary)
+        self.home=discord.ui.Button(label="HOME",style=discord.ButtonStyle.secondary)
+        self.next=discord.ui.Button(label="NEXT ›",style=discord.ButtonStyle.secondary)
         self.previous.callback=self.prev_page
+        self.home.callback=self.go_home
         self.next.callback=self.next_page
         self.add_item(self.previous)
+        self.add_item(self.home)
         self.add_item(self.next)
 
     async def interaction_check(self,i):
@@ -75,21 +92,41 @@ class HelpView(discord.ui.View):
         return True
 
     def render(self):
-        emoji,entries=self.categories[self.category]
-        page_count=max(1,(len(entries)+PAGE_SIZE-1)//PAGE_SIZE)
-        self.page=max(0,min(page_count-1,self.page))
         for option in self.menu.options:
             option.default=option.value==self.category
+        self.home.disabled=self.category is None
+        if self.category is None:
+            self.previous.disabled=self.next.disabled=True
+            self.page=0
+            total=sum(len(entries) for _,entries in self.categories.values())
+            access="OWNER" if "Owner" in self.categories else "STANDARD"
+            rows=[f"{gold('STATUS')}     ONLINE",f"{gold('ACCESS')}     {access}",
+                  f"{gold('COMMANDS')}   {total}",""]
+            for index,(category,(_,entries)) in enumerate(self.categories.items(),1):
+                rows.append(f"{gold(f'{index:02d}')}  {module_label(category).upper():<16} [{len(entries):02d}]")
+            card=discord.Embed(title="⭐ ROCKSTAR // SYSTEM",description=terminal(rows)+"\nSelect a module below to browse its commands.",color=EMBED_COLOR)
+            card.set_footer(text=f"{FOOTER_TEXT} • COMMAND TERMINAL")
+            return card
+
+        _,entries=self.categories[self.category]
+        page_count=max(1,(len(entries)+PAGE_SIZE-1)//PAGE_SIZE)
+        self.page=max(0,min(page_count-1,self.page))
         self.previous.disabled=self.page==0
         self.next.disabled=self.page+1==page_count
-        body="\n\n".join(f"**/{name}**\n{description}" for name,description in entries[self.page*PAGE_SIZE:(self.page+1)*PAGE_SIZE])
-        card=discord.Embed(title=f"⭐ Rockstar · {emoji} {self.category}",description=body,color=EMBED_COLOR)
-        section={"Moderation":"Security","Assets":"Marketplace","Owner":"Security"}.get(self.category,self.category)
-        card.set_footer(text=f"⭐ Rockstar {section}\n{FOOTER_TEXT} · Page {self.page+1}/{page_count} · {len(entries)} commands")
+        label=module_label(self.category).upper()
+        header=terminal([f"{gold('MODULE')}     {label}",f"{gold('PAGE')}       {self.page+1:02d}/{page_count:02d}  |  {len(entries)} COMMANDS"])
+        body="\n\n".join(f"`/{name}`\n{description}" for name,description in entries[self.page*PAGE_SIZE:(self.page+1)*PAGE_SIZE])
+        card=discord.Embed(title=f"⭐ ROCKSTAR // {label}",description=header+"\n"+body,color=EMBED_COLOR)
+        card.set_footer(text=f"{FOOTER_TEXT} • COMMAND TERMINAL")
         return card
 
     async def choose(self,i):
         self.category=self.menu.values[0]
+        self.page=0
+        await i.response.edit_message(embed=self.render(),view=self)
+
+    async def go_home(self,i):
+        self.category=None
         self.page=0
         await i.response.edit_message(embed=self.render(),view=self)
 
