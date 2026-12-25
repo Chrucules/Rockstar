@@ -15,6 +15,23 @@ def score(cards):
         aces-=1
     return total
 
+def card_labels(cards):
+    """Display standard card ranks. Do not invent suits for the rank-only deck."""
+    ranks = {1: "A", 11: "J", 12: "Q", 13: "K"}
+    return " · ".join(ranks.get(card, str(card)) for card in cards)
+
+
+def hand_display(player, dealer, *, reveal=False):
+    """Always show the player's numeric score; never expose a hidden dealer card."""
+    dealer_cards = card_labels(dealer) if reveal else card_labels(dealer[:1]) + " · ?"
+    dealer_score = score(dealer if reveal else dealer[:1])
+    dealer_label = "Dealer total" if reveal else "Dealer visible total"
+    return (f"**Your cards:** {card_labels(player)}\n"
+            f"**Your total: {score(player)}**\n\n"
+            f"**Dealer cards:** {dealer_cards}\n"
+            f"**{dealer_label}: {dealer_score}**")
+
+
 def deck():
     cards=list(range(1,14))*4
     secrets.SystemRandom().shuffle(cards)
@@ -133,20 +150,22 @@ class Blackjack(commands.Cog):
                 finished=expired or natural or dealer_natural or score(p)>=21 or action=="stand"
                 if finished:
                     payout=settle_return(p,d,cards,wager)
-                    ps,ds=score(p),score(d)
+                    ps=score(p)
                     await db.payout(c,g,u,game+":result","blackjack:result",payout)
                     await c.execute("DELETE FROM rc_blackjack WHERE guild_id=$1 AND user_id=$2",g,u)
                     outcome="Push — stake returned." if payout==wager else "You win!" if payout>wager else "Bust!" if ps>21 else "Dealer wins."
-                    body=("Time expired — automatically stood.\n" if expired else "")+f"{outcome}\nPlayer: {p} ({ps})\nDealer: {d} ({ds})\nReturn: {payout:,} RC\nNet: {payout-wager:+,} RC"
+                    body=(("Time expired — automatically stood.\n" if expired else "")
+                          + f"**{outcome}**\n\n" + hand_display(p,d,reveal=True)
+                          + f"\n\n**Wager:** {wager:,} RC\n**Return:** {payout:,} RC\n**Net:** {payout-wager:+,} RC")
                 else:
                     await c.execute("""INSERT INTO rc_blackjack(guild_id,user_id,game_id,wager,state) VALUES($1,$2,$3,$4,$5)
                         ON CONFLICT(guild_id,user_id) DO UPDATE SET state=EXCLUDED.state,expires=now()+interval '3 minutes'""",g,u,game,wager,json.dumps(state))
                     active=True
-                    body=f"Player: {p} ({score(p)})\\nDealer: {d[0]}, hidden\\nWager: {wager:,} RC"
+                    body=hand_display(p,d)+f"\n\n**Wager:** {wager:,} RC"
         except EconomyError as exc:
             await i.followup.send(embed=branded_embed(section="Casino",title="⭐ Blackjack",description=str(exc)),ephemeral=True)
             return
-        embed=branded_embed(section="Casino",title="⭐ Blackjack",description=body.replace("\\n","\n"),color=0xFFD700)
+        embed=branded_embed(section="Casino",title="⭐ Blackjack",description=body,color=0xFFD700)
         view=Controls(self,game,i.user.id,state.get("revision",0)) if active else None
         if source is not None:
             # A deferred component update edits the clicked message. None is

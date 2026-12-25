@@ -99,6 +99,68 @@ class FoundationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await account_reconciliation(c,1),[])
             self.assertEqual(await payout_discrepancies(c,1),0)
 
+    async def test_pay_wallet_and_bank_split_with_ledger_reconciliation(self):
+        await self.db.move(1,10,"deposit:10",900,True)
+        self.assertEqual(await self.db.pay(1,10,20,"mixed-pay",250),0)
+        self.assertEqual(await self.db.balance(1,10),{"wallet":0,"bank":750})
+        self.assertEqual(await self.db.balance(1,20),{"wallet":1250,"bank":0})
+        self.assertEqual(await self.db.pay(1,10,20,"bank-pay",200),0)
+        self.assertEqual(await self.db.balance(1,10),{"wallet":0,"bank":550})
+        self.assertEqual(await self.db.balance(1,20),{"wallet":1450,"bank":0})
+        from utils.reconciliation import account_reconciliation
+        async with self.db.pool.acquire() as c:
+            rows=await c.fetch("SELECT wallet_delta,bank_delta FROM rc_ledger WHERE operation_id=ANY($1::text[]) ORDER BY operation_id",["mixed-pay:out","bank-pay:out"])
+            self.assertEqual([dict(row) for row in rows],[{"wallet_delta":0,"bank_delta":-200},{"wallet_delta":-100,"bank_delta":-150}])
+            self.assertEqual(await account_reconciliation(c,1),[])
+        with self.assertRaisesRegex(EconomyError,"Shortfall: 50 RC"):
+            await self.db.pay(1,10,20,"too-much",600)
+        with self.assertRaisesRegex(EconomyError,"already processed"):
+            await self.db.pay(1,10,20,"bank-pay",200)
+        self.assertEqual(await self.db.balance(1,10),{"wallet":0,"bank":550})
+        self.assertEqual(await self.db.balance(1,20),{"wallet":1450,"bank":0})
+
+    async def test_pay_bank_only_concurrent_and_controls(self):
+        await self.db.move(1,10,"deposit:10",1000,True)
+        for sql, message in (
+            ("INSERT INTO rc_account_controls VALUES(1,10,TRUE)","frozen"),
+            ("INSERT INTO rc_economy_controls VALUES(1,TRUE)","maintenance"),
+        ):
+            async with self.db.pool.acquire() as c:
+                await c.execute(sql)
+            with self.assertRaisesRegex(EconomyError,message):
+                await self.db.pay(1,10,20,"blocked",100)
+            self.assertEqual(await self.db.balance(1,10),{"wallet":0,"bank":1000})
+            async with self.db.pool.acquire() as c:
+                await c.execute("TRUNCATE rc_account_controls,rc_economy_controls")
+        results=await asyncio.gather(
+            self.db.pay(1,10,20,"concurrent1",750),
+            self.db.pay(1,10,30,"concurrent2",750),
+            return_exceptions=True)
+        denied=[x for x in results if isinstance(x,EconomyError)]
+        self.assertEqual(len(denied),1)
+        self.assertIn("Shortfall: 500 RC",str(denied[0]))
+        self.assertEqual(await self.db.balance(1,10),{"wallet":0,"bank":250})
+        self.assertEqual(sum([(await self.db.balance(1,u))["wallet"] for u in (20,30)]),2750)
+
+    async def test_pay_command_and_clear_errors(self):
+        from cogs.economy import Economy
+        cog=Economy(self.bot)
+        cog.db=self.db
+        await self.db.move(1,10,"deposit:10",1000,True)
+        recipient=SimpleNamespace(id=20,bot=False,mention="<@20>")
+        i=self.interaction(10)
+        await cog.pay.callback(cog,i,recipient,200)
+        body=i.followup.send.call_args.kwargs["embed"].description
+        self.assertIn("Transferred **200 RC**",body)
+        self.assertIn("wallet first, then bank",body)
+        self.assertEqual(await self.db.balance(1,10),{"wallet":0,"bank":800})
+        i=self.interaction(10)
+        await cog.pay.callback(cog,i,recipient,900)
+        body=i.followup.send.call_args.kwargs["embed"].description
+        self.assertIn("Wallet: 0 RC | Bank: 800 RC",body)
+        self.assertIn("Shortfall: 100 RC",body)
+        self.assertEqual(await self.db.balance(1,20),{"wallet":1200,"bank":0})
+
     async def test_legacy_opening_reconciliation_is_non_destructive(self):
         from utils.reconciliation import account_reconciliation
         async with self.db.pool.acquire() as c,c.transaction():
@@ -222,7 +284,10 @@ class FoundationTests(unittest.IsolatedAsyncioTestCase):
                 from cogs.giveaways import GiveawayView
                 self.assertTrue(any(isinstance(v,GiveawayView) and v.is_persistent() for v in bot.persistent_views))
                 self.assertIsNotNone(bot.get_cog("Economy").db.pool)
-                self.assertEqual(len(bot.tree.get_commands()),98)
+                # /afk was added to the deployed branch without updating this baseline.
+                self.assertEqual(len(bot.tree.get_commands()),99)
+                for name in ("afk","blackjack","pay"):
+                    self.assertIsNotNone(bot.tree.get_command(name))
                 self.assertIsNone(bot.tree.get_command("antiraid"))
                 self.assertIsNone(bot.tree.get_command("antinuke"))
                 self.assertIsNone(bot.tree.get_command("music"))
@@ -403,6 +468,10 @@ class FoundationTests(unittest.IsolatedAsyncioTestCase):
         # Player 10+2, dealer 10+7; hit 8 -> 20; stand wins.
         with patch("cogs.blackjack.deck",return_value=[8,7,10,2,10]):
             await cog.blackjack.callback(cog,start,100)
+        initial=start.followup.send.call_args.kwargs["embed"].description
+        self.assertIn("**Your total: 12**",initial)
+        self.assertIn("**Dealer cards:** 10 · ?",initial)
+        self.assertIn("**Dealer visible total: 10**",initial)
         view=start.followup.send.call_args.kwargs["view"]
         hit=next(b for b in view.children if b.label=="Hit")
         wrong=self.component_interaction(20)
@@ -411,7 +480,7 @@ class FoundationTests(unittest.IsolatedAsyncioTestCase):
         await hit.callback(pressed)
         pressed.response.defer.assert_awaited_once_with(ephemeral=True,thinking=False)
         new_view=pressed.edit_original_response.call_args.kwargs["view"]
-        self.assertIn("20",pressed.edit_original_response.call_args.kwargs["embed"].description)
+        self.assertIn("**Your total: 20**",pressed.edit_original_response.call_args.kwargs["embed"].description)
         self.assertTrue(view.is_finished())
         stale=self.component_interaction(10)
         await hit.callback(stale)
@@ -420,7 +489,12 @@ class FoundationTests(unittest.IsolatedAsyncioTestCase):
         stand=self.component_interaction(10)
         await next(b for b in new_view.children if b.label=="Stand").callback(stand)
         self.assertIsNone(stand.edit_original_response.call_args.kwargs["view"])
-        self.assertIn("You win!",stand.edit_original_response.call_args.kwargs["embed"].description)
+        settled=stand.edit_original_response.call_args.kwargs["embed"].description
+        self.assertIn("You win!",settled)
+        self.assertIn("**Your total: 20**",settled)
+        self.assertIn("**Dealer total: 17**",settled)
+        self.assertIn("**Return:** 200 RC",settled)
+        self.assertNotIn("· ?",settled)
         self.assertEqual((await self.db.balance(1,10))["wallet"],1100)
         again=self.component_interaction(10)
         await next(b for b in new_view.children if b.label=="Stand").callback(again)

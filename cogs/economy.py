@@ -61,16 +61,16 @@ class Economy(commands.Cog):
     async def withdraw(self, interaction: discord.Interaction, amount: app_commands.Range[int, 1, 1000000000]):
         await self.move(interaction, amount, False)
 
-    @app_commands.command(name="pay", description="Transfer fictional credits to a member")
+    @app_commands.command(name="pay", description="Pay a member using wallet credits first, then bank credits")
     @app_commands.guild_only()
     async def pay(self, interaction: discord.Interaction, member: discord.Member, amount: app_commands.Range[int, 1, 1000000000]):
         async def action():
             if member.bot:
                 raise EconomyError("Bots cannot receive credits.")
             overflow=await self.db.pay(interaction.guild_id, interaction.user.id, member.id, str(interaction.id), amount)
-            result=f"Transferred **{amount:,} RC** to {member.mention}."
+            result=f"Transferred **{amount:,} RC** to {member.mention}.\nFunds are taken from your wallet first, then bank."
             if overflow:
-                result+=f" {overflow:,} RC reserved for the recipient because their wallet is full."
+                result+=f"\n**{overflow:,} RC** is reserved for the recipient because their wallet is full. They can use /claimpayouts after making space."
             return result
         await self.reply(interaction, action, section="Banking")
 

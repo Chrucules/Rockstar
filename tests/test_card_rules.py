@@ -1,6 +1,6 @@
 """Rule and conservation regressions for the existing fictional card games."""
 import unittest
-from cogs.blackjack import score,settle_return
+from cogs.blackjack import score,settle_return,hand_display,card_labels
 from utils.poker import rank_five,best_hand,distribute_pots,validate_chips
 
 class CardRuleTests(unittest.TestCase):
@@ -11,6 +11,20 @@ class CardRuleTests(unittest.TestCase):
         self.assertEqual(settle_return([1,13],[10,7],[],100),250)
         self.assertEqual(settle_return([1,13],[1,10],[],100),100)
         self.assertEqual(settle_return([7,7,7],[1,10],[],100),0)
+
+    def test_blackjack_display_ranks_and_numeric_totals(self):
+        self.assertEqual(card_labels([1,2,10,11,12,13]),"A · 2 · 10 · J · Q · K")
+        active=hand_display([1,1,9],[10,13])
+        self.assertIn("**Your total: 21**",active)
+        self.assertIn("**Dealer cards:** 10 · ?",active)
+        self.assertIn("**Dealer visible total: 10**",active)
+        self.assertNotIn("K",active)
+        self.assertNotIn("20",active)
+        final=hand_display([10,6,8],[10,13],reveal=True)
+        self.assertIn("**Your total: 24**",final)
+        self.assertIn("**Dealer cards:** 10 · K",final)
+        self.assertIn("**Dealer total: 20**",final)
+        self.assertNotIn("?",final)
 
     def test_blackjack_dealer_hits_sixteen_stands_soft_seventeen(self):
         dealer=[10,6]

@@ -216,12 +216,29 @@ class Database:
                                      -amount if deposit else amount,amount if deposit else -amount)
 
     async def pay(self,guild,sender,recipient,operation,amount):
-        if sender == recipient or type(amount) is not int or not 0 < amount <= 1000000000:
-            raise EconomyError("Invalid transfer.")
+        """Transfer fictional credits, taking wallet funds before bank funds.
+
+        Both accounts are locked in ascending user order. The debit, credit,
+        pending overflow and ledger entries commit together or roll back.
+        """
+        if sender == recipient:
+            raise EconomyError("You cannot pay yourself.")
+        if type(amount) is not int or not 0 < amount <= 1000000000:
+            raise EconomyError("Transfer amount must be between 1 and 1,000,000,000 RC.")
         async with self.pool.acquire() as conn, conn.transaction():
+            rows = {}
             for user in sorted((sender,recipient)):
-                await self.account(conn,guild,user)
-            await self.change(conn,guild,sender,operation+":out","pay",-amount)
+                rows[user] = await self.account(conn,guild,user)
+            wallet, bank = rows[sender]["wallet"], rows[sender]["bank"]
+            if wallet + bank < amount:
+                raise EconomyError(
+                    f"Insufficient funds. Payment: {amount:,} RC | "
+                    f"Wallet: {wallet:,} RC | Bank: {bank:,} RC | "
+                    f"Shortfall: {amount-wallet-bank:,} RC."
+                )
+            wallet_used = min(wallet, amount)
+            await self.change(conn,guild,sender,operation+":out","pay",
+                              -wallet_used,-(amount-wallet_used))
             return await self.payout(conn,guild,recipient,operation+":in","receive",amount)
 
     async def reward(self,guild,user,operation,kind,amount,seconds):

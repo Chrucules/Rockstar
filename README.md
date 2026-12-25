@@ -39,7 +39,8 @@ PostgreSQL (guild-scoped balances, ledger, games, assets, owner state)
   commands only if every cog loads.
 - Account mutations, stakes and payouts use transactions and unique operation
   IDs. Casino wagers use wallet credits first, then bank credits; daily limits
-  and statistics count both sources. Returns and refunds go to the wallet,
+  and statistics count both sources. Member payments (/pay) also use the wallet
+  first and the bank for any remaining amount. Returns and refunds go to the wallet,
   with overflow retained for `/claimpayouts`.
 - `/economyadmin reconcile` reports unexplained ledger differences without
   changing balances.
