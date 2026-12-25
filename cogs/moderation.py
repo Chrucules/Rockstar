@@ -727,12 +727,31 @@ class Moderation(commands.Cog):
 
     @staticmethod
     def scramble_nickname(name):
-        chars=list(name.strip()[:32])
-        random.SystemRandom().shuffle(chars)
-        scrambled="".join(chars).strip()
-        if not scrambled or scrambled==name:
-            scrambled=(name.strip()[:31]+"?") if len(name.strip())<32 or name[-1]!="?" else name[:31]+"!"
-        return scrambled[:32]
+        # Use visible keyboard spam instead of rearranging the member's name.
+        rng=random.SystemRandom()
+        scrambled="".join(rng.choices("asdfghjkl",k=14))
+        if scrambled==name.strip().casefold():
+            scrambled=("s" if scrambled[0]=="a" else "a")+scrambled[1:]
+        return scrambled
+
+    @staticmethod
+    async def verified_ragebait_nickname(member,nickname,reason):
+        """Check the persisted guild nickname, not the slash command's cached Member."""
+        try:
+            await member.edit(nick=nickname,reason=reason)
+            updated=await member.guild.fetch_member(member.id)
+        except discord.HTTPException as exc:
+            logging.getLogger(__name__).warning("Ragebait nickname update/verification failed in guild %s: HTTP %s (Discord %s)",
+                                              member.guild.id,exc.status,exc.code)
+            return f"Discord could not change or verify the server nickname (HTTP {exc.status}, code {exc.code}). Check Manage Nicknames and role hierarchy."
+        if updated.nick!=nickname:
+            logging.getLogger(__name__).warning("Ragebait nickname verification mismatch in guild %s",member.guild.id)
+            return "Discord did not retain the requested server nickname. Another nickname change may have occurred."
+        return None
+
+    @staticmethod
+    def nickname_label(nickname):
+        return discord.utils.escape_markdown(discord.utils.escape_mentions(nickname or "No server nickname"))
 
     @staticmethod
     def ragebait_permission_error(moderator,member):
@@ -795,12 +814,31 @@ class Moderation(commands.Cog):
         key=(interaction.guild_id,user.id)
         await interaction.response.defer(ephemeral=True)
         async with self.ragebait_guard:
-            if key in self.ragebait_sessions:
-                await interaction.followup.send(embed=error("A session or nickname backup already exists. Use /unragebait first."),ephemeral=True)
+            try:
+                user=await interaction.guild.fetch_member(user.id)
+            except discord.HTTPException:
+                await interaction.followup.send(embed=error("I couldn't retrieve the member's current server nickname from Discord."),ephemeral=True)
                 return
             msg=self.ragebait_permission_error(interaction.user,user)
             if msg:
                 await interaction.followup.send(embed=error(msg),ephemeral=True)
+                return
+            saved=self.ragebait_sessions.get(key)
+            if saved is not None:
+                if not saved.active:
+                    await interaction.followup.send(embed=error("A nickname backup already exists. Use /unragebait first."),ephemeral=True)
+                    return
+                if user.nick!=saved.scrambled_nick:
+                    if user.nick!=saved.original_nick or self.ragebait_permission_error(interaction.guild.get_member(saved.moderator_id),user):
+                        await interaction.followup.send(embed=error("The nickname or original moderator's permissions changed. Use /unragebait before starting a new session."),ephemeral=True)
+                        return
+                    # An explicit repeat command can repair a missing scramble without
+                    # overwriting the original nickname backup or another moderator's edit.
+                    failure=await self.verified_ragebait_nickname(user,saved.scrambled_nick,f"Rockstar ragebait retry by {interaction.user.id}")
+                    if failure:
+                        await interaction.followup.send(embed=error(f"Ragebait was already active. {failure}"),ephemeral=True)
+                        return
+                await interaction.followup.send(embed=success(f"Ragebait is already active. Verified server nickname: **{self.nickname_label(saved.scrambled_nick)}**."),ephemeral=True)
                 return
             session=RagebaitSession(interaction.user.id,user.nick,self.scramble_nickname(user.display_name),False)
             pool=self.bot.get_cog("Economy").db.pool
@@ -809,17 +847,16 @@ class Moderation(commands.Cog):
                 await c.execute("INSERT INTO rc_ragebait VALUES($1,$2,$3,$4,$5,FALSE)",
                                 *key,session.moderator_id,session.original_nick,session.scrambled_nick)
             self.ragebait_sessions[key]=session
-            try:
-                await user.edit(nick=session.scrambled_nick,reason=f"Rockstar ragebait by {interaction.user.id}")
-            except discord.HTTPException:
-                await interaction.followup.send(embed=error("Discord refused the nickname change. No active moderation was started; use /unragebait to clear the backup."),ephemeral=True)
+            failure=await self.verified_ragebait_nickname(user,session.scrambled_nick,f"Rockstar ragebait by {interaction.user.id}")
+            if failure:
+                await interaction.followup.send(embed=error(f"{failure} No active moderation was started; use /unragebait to clear or restore the backup."),ephemeral=True)
                 return
             async with pool.acquire() as c:
                 await c.execute("UPDATE rc_ragebait SET active=TRUE WHERE guild_id=$1 AND member_id=$2",*key)
             session=replace(session,active=True)
             self.ragebait_sessions[key]=session
             self.launch_ragebait(interaction.guild,key,session)
-        await interaction.followup.send(embed=success("Ragebait enabled. New messages will be removed in permitted channels, the server nickname is scrambled, and brief timeouts continue until /unragebait."),ephemeral=True)
+        await interaction.followup.send(embed=success(f"Ragebait enabled. Verified server nickname: **{self.nickname_label(session.scrambled_nick)}**. New messages will be removed in permitted channels, and brief timeouts continue until /unragebait. Their global username is unchanged."),ephemeral=True)
 
     @discord.app_commands.guild_only()
     @discord.app_commands.command(name="unragebait",description="Disable ragebait")
@@ -845,13 +882,20 @@ class Moderation(commands.Cog):
                 task.cancel()
                 await asyncio.gather(task,return_exceptions=True)
             # Preserve unrelated nickname changes made after the original command.
+            try:
+                user=await interaction.guild.fetch_member(user.id)
+            except discord.HTTPException:
+                await interaction.followup.send(embed=error("Message deletion and timeout cycling stopped. I couldn't verify the current nickname; the backup is saved. Retry /unragebait."),ephemeral=True)
+                return
             if user.nick==session.scrambled_nick:
-                try:
-                    await user.edit(nick=session.original_nick,reason=f"Rockstar unragebait by {interaction.user.id}")
-                except discord.HTTPException:
-                    await interaction.followup.send(embed=error("Message deletion and timeout cycling stopped. Discord refused nickname restoration; the backup is saved. Retry /unragebait after checking permissions."),ephemeral=True)
+                allowed,msg=can_target(interaction.user,user)
+                failure=msg if not allowed else await self.verified_ragebait_nickname(user,session.original_nick,f"Rockstar unragebait by {interaction.user.id}")
+                if failure:
+                    await interaction.followup.send(embed=error(f"Message deletion and timeout cycling stopped. {failure} The backup is saved; retry /unragebait after checking permissions."),ephemeral=True)
                     return
                 restored="Original server nickname restored."
+            elif user.nick==session.original_nick:
+                restored="The original server nickname is already in place."
             else:
                 restored="The server nickname was already changed, so the newer nickname was left intact."
             async with pool.acquire() as c:

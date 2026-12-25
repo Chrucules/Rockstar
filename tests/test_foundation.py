@@ -824,6 +824,7 @@ class FoundationTests(unittest.IsolatedAsyncioTestCase):
             member.nick=nick
         member.edit=AsyncMock(side_effect=change_nick)
         guild.get_member=lambda uid:{10:moderator,71:member}.get(uid)
+        guild.fetch_member=AsyncMock(side_effect=guild.get_member)
         self.bot.get_guild=lambda gid:guild if gid==1 else None
         channel=SimpleNamespace(permissions_for=lambda actor:actor.guild_permissions)
         def interaction():
@@ -837,13 +838,20 @@ class FoundationTests(unittest.IsolatedAsyncioTestCase):
         before=Moderation(self.bot)
         await before.cog_load()
         self.addCleanup(before.cog_unload)
-        await before.ragebait.callback(before,interaction(),member)
-        self.assertNotEqual(member.nick,"Rockstar")
+        activated=interaction()
+        await before.ragebait.callback(before,activated,member)
+        self.assertRegex(member.nick,r"^[asdfghjkl]{14}$")
+        self.assertIn("Verified server nickname",activated.followup.send.call_args.kwargs["embed"].description)
         scrambled=member.nick
         self.assertTrue(before.ragebait_sessions[1,71].active)
         # Do not replace the original nickname backup on repeated activation.
         await before.ragebait.callback(before,interaction(),member)
         self.assertEqual(member.edit.await_count,1)
+        # An explicit retry repairs a nickname that reverted to its original state.
+        member.nick=None
+        await before.ragebait.callback(before,interaction(),member)
+        self.assertEqual(member.nick,scrambled)
+        self.assertIsNone(before.ragebait_sessions[1,71].original_nick)
         before.cog_unload()
         restarted=Moderation(self.bot)
         await restarted.cog_load()
@@ -884,7 +892,10 @@ class FoundationTests(unittest.IsolatedAsyncioTestCase):
         async with self.db.pool.acquire() as c:
             self.assertFalse(await c.fetchval("SELECT active FROM rc_ragebait WHERE member_id=71"))
         member.edit.side_effect=change_nick
-        await restarted.unragebait.callback(restarted,interaction(),member)
+        # Slash-command member data may be stale; restore the fresh guild member.
+        stale_member=SimpleNamespace(**vars(member))
+        stale_member.nick=None
+        await restarted.unragebait.callback(restarted,interaction(),stale_member)
         self.assertIsNone(member.nick)
         self.assertNotIn((1,71),restarted.ragebait_sessions)
         # A later unrelated nickname edit is not overwritten on deactivation.
@@ -894,6 +905,13 @@ class FoundationTests(unittest.IsolatedAsyncioTestCase):
         member.nick="Moderator-approved replacement"
         await restarted.unragebait.callback(restarted,interaction(),member)
         self.assertEqual(member.nick,"Moderator-approved replacement")
+        # Discord returning success without applying the nickname must not be reported as success.
+        member.edit.side_effect=None
+        not_applied=interaction()
+        await restarted.ragebait.callback(restarted,not_applied,member)
+        self.assertIn("did not retain",not_applied.followup.send.call_args.kwargs["embed"].description)
+        self.assertFalse(restarted.ragebait_sessions[1,71].active)
+        await restarted.unragebait.callback(restarted,interaction(),member)
         async with self.db.pool.acquire() as c:
             self.assertEqual(await c.fetchval("SELECT count(*) FROM rc_ragebait"),0)
 

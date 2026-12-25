@@ -10,11 +10,11 @@ from cogs import welcome
 class ModerationRuntimeTests(unittest.IsolatedAsyncioTestCase):
     def test_ragebait_nickname_scramble(self):
         from cogs.moderation import Moderation
-        for nickname in ("Rockstar", "x", "aaaa", "?"*32, "a"*32, "Test name", "🙂"):
+        for nickname in ("Rockstar", "x", "aaaa", "?"*32, "a"*32, "Test name", "🙂", "asdfghjklasdfg"):
             for _ in range(10):
                 scrambled=Moderation.scramble_nickname(nickname)
                 self.assertNotEqual(scrambled,nickname)
-                self.assertTrue(1<=len(scrambled)<=32)
+                self.assertRegex(scrambled,r"^[asdfghjkl]{14}$")
 
     def test_owner_and_role_hierarchy(self):
         guild=SimpleNamespace(owner_id=1,me=SimpleNamespace(top_role=100))

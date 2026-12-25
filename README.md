@@ -56,7 +56,8 @@ PostgreSQL (guild-scoped balances, ledger, games, assets, owner state)
 - The existing `/safety` command saves its recovery snapshot in PostgreSQL
   before modifying Discord. Failed restoration preserves the backup for retry.
 - `/ragebait` saves a guild-scoped moderation session and original server
-  nickname before applying a scrambled nickname, brief timeouts and deletion
+  nickname before applying and verifying a random 14-character keyboard-spam
+  server nickname, brief timeouts and deletion
   of new messages in channels where both the moderator and bot can manage
   messages. Sessions survive restarts; `/unragebait` stops the session and
   restores the saved nickname if it has not been changed separately. Failed
