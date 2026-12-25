@@ -55,6 +55,13 @@ PostgreSQL (guild-scoped balances, ledger, games, assets, owner state)
   behavior.
 - The existing `/safety` command saves its recovery snapshot in PostgreSQL
   before modifying Discord. Failed restoration preserves the backup for retry.
+- `/ragebait` saves a guild-scoped moderation session and original server
+  nickname before applying a scrambled nickname, brief timeouts and deletion
+  of new messages in channels where both the moderator and bot can manage
+  messages. Sessions survive restarts; `/unragebait` stops the session and
+  restores the saved nickname if it has not been changed separately. Failed
+  nickname restoration leaves a backup for retry. Both commands require
+  Moderate Members, Manage Messages and Manage Nicknames and respect role hierarchy.
 - `ROCKSTAR_SAFETY_DB_PATH` is an optional **legacy import** path. Active
   SQLite snapshots are imported once per guild when present; the old file is
   left untouched. If an old ephemeral file was lost, its original data cannot

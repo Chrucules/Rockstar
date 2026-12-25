@@ -2,9 +2,11 @@ import discord
 from discord.ext import commands
 import asyncio
 import logging
+import random
 import re
 import time
 from collections import OrderedDict
+from dataclasses import dataclass, replace
 from datetime import timedelta
 
 from utils.embeds import section_helpers
@@ -17,11 +19,21 @@ from config import OWNER_ID
 _BLOCKED_PHRASES = re.compile(r"\b(?:lily|at\s+ease)\b", re.IGNORECASE)
 
 
+@dataclass(frozen=True)
+class RagebaitSession:
+    moderator_id: int
+    original_nick: str | None
+    scrambled_nick: str
+    active: bool
+
+
 class Moderation(commands.Cog):
 
     def __init__(self, bot):
         self.bot=bot
         self.ragebait_tasks={}
+        self.ragebait_sessions={}
+        self.ragebait_guard=asyncio.Lock()
         self.deleted_messages=OrderedDict()
         self.edited_messages=OrderedDict()
         self.channel_lock=asyncio.Lock()
@@ -66,6 +78,15 @@ class Moderation(commands.Cog):
                     previous_view BOOLEAN,previous_send BOOLEAN,previous_history BOOLEAN,
                     previous_connect BOOLEAN,
                     PRIMARY KEY(guild_id,member_id,channel_id))""")
+            await c.execute("""CREATE TABLE IF NOT EXISTS rc_ragebait (
+                guild_id BIGINT NOT NULL,member_id BIGINT NOT NULL,
+                moderator_id BIGINT NOT NULL,original_nick TEXT,
+                scrambled_nick TEXT NOT NULL,active BOOLEAN NOT NULL DEFAULT FALSE,
+                PRIMARY KEY(guild_id,member_id))""")
+            rows=await c.fetch("SELECT * FROM rc_ragebait")
+            self.ragebait_sessions={(row["guild_id"],row["member_id"]):RagebaitSession(
+                row["moderator_id"],row["original_nick"],row["scrambled_nick"],row["active"])
+                for row in rows}
         self.voice_sweep_task=asyncio.create_task(self.voice_sweep_loop())
 
     @commands.Cog.listener()
@@ -149,12 +170,22 @@ class Moderation(commands.Cog):
         if self.blocked_phrase(message.content):
             await self.delete_blocked_message(message)
             return
-        task=self.ragebait_tasks.get((message.guild.id,message.author.id))
-        if task and not task.done():
-            try:
-                await message.delete()
-            except discord.HTTPException:
-                pass
+        session=self.ragebait_sessions.get((message.guild.id,message.author.id))
+        if session is None or not session.active:
+            return
+        moderator=message.guild.get_member(session.moderator_id)
+        member=message.guild.get_member(message.author.id)
+        if self.ragebait_permission_error(moderator,member):
+            return
+        if not (message.channel.permissions_for(moderator).manage_messages
+                and message.channel.permissions_for(message.guild.me).manage_messages):
+            return
+        try:
+            await message.delete()
+        except discord.NotFound:
+            pass
+        except discord.HTTPException:
+            logging.getLogger(__name__).warning("Ragebait message deletion refused in guild %s",message.guild.id)
 
     @staticmethod
     def assignable_role(guild,role):
@@ -694,57 +725,140 @@ class Moderation(commands.Cog):
     # ==========================
 
 
+    @staticmethod
+    def scramble_nickname(name):
+        chars=list(name.strip()[:32])
+        random.SystemRandom().shuffle(chars)
+        scrambled="".join(chars).strip()
+        if not scrambled or scrambled==name:
+            scrambled=(name.strip()[:31]+"?") if len(name.strip())<32 or name[-1]!="?" else name[:31]+"!"
+        return scrambled[:32]
+
+    @staticmethod
+    def ragebait_permission_error(moderator,member):
+        if moderator is None or member is None or member.guild.me is None:
+            return "The member, moderator or bot is unavailable."
+        if member.bot or member.guild_permissions.administrator:
+            return "This action cannot target a bot or administrator."
+        allowed,msg=can_target(moderator,member)
+        if not allowed:
+            return msg
+        for actor,label in ((moderator,"You"),(member.guild.me,"I")):
+            permissions=actor.guild_permissions
+            if not (permissions.moderate_members and permissions.manage_messages and permissions.manage_nicknames):
+                return f"{label} need Moderate Members, Manage Messages and Manage Nicknames."
+        return None
+
+    def launch_ragebait(self,guild,key,session):
+        task=self.ragebait_tasks.get(key)
+        if task is None or task.done():
+            self.ragebait_tasks[key]=asyncio.create_task(self.ragebait_loop(guild,key[1],session.moderator_id))
+
+    @commands.Cog.listener()
+    async def on_ready(self):
+        # Saved sessions survive a bot restart; restart only their timeout tasks.
+        for key,session in list(self.ragebait_sessions.items()):
+            guild=self.bot.get_guild(key[0])
+            if guild is not None and session.active:
+                self.launch_ragebait(guild,key,session)
+
     async def ragebait_loop(self,guild,user_id,moderator_id):
         key=(guild.id,user_id)
         try:
             while True:
+                session=self.ragebait_sessions.get(key)
+                if session is None or not session.active:
+                    return
                 member=guild.get_member(user_id)
                 moderator=guild.get_member(moderator_id)
-                if member is None or moderator is None or not moderator.guild_permissions.moderate_members:
-                    return
-                allowed,_=can_target(moderator,member)
-                if not allowed:
+                if self.ragebait_permission_error(moderator,member):
                     return
                 # Never clear or shorten an independently applied normal mute.
                 if not member.is_timed_out():
                     await member.timeout(timedelta(seconds=5),reason="Rockstar ragebait")
                 await asyncio.sleep(10)
         except discord.HTTPException:
-            logging.getLogger(__name__).warning("Ragebait task stopped: Discord refused timeout")
+            # A failed timeout must not discard the saved session or nickname backup.
+            logging.getLogger(__name__).warning("Ragebait timeout task stopped: Discord refused timeout")
         finally:
             if self.ragebait_tasks.get(key) is asyncio.current_task():
                 self.ragebait_tasks.pop(key,None)
 
     @discord.app_commands.guild_only()
-    @discord.app_commands.command(name="ragebait",description="Silently ragebait a user")
-    @discord.app_commands.checks.has_permissions(moderate_members=True)
+    @discord.app_commands.command(name="ragebait",description="Apply temporary message, timeout and nickname moderation")
+    @discord.app_commands.checks.has_permissions(moderate_members=True,manage_messages=True,manage_nicknames=True)
     async def ragebait(self,interaction,user:discord.Member):
-        allowed,msg=can_target(interaction.user,user)
-        if not allowed:
+        msg=self.ragebait_permission_error(interaction.user,user)
+        if msg:
             await interaction.response.send_message(embed=error(msg),ephemeral=True)
             return
         key=(interaction.guild_id,user.id)
-        if key in self.ragebait_tasks:
-            await interaction.response.send_message(embed=error("Ragebait is already active."),ephemeral=True)
-            return
-        self.ragebait_tasks[key]=asyncio.create_task(self.ragebait_loop(interaction.guild,user.id,interaction.user.id))
-        await interaction.response.send_message(embed=success("Ragebait enabled silently."),ephemeral=True)
+        await interaction.response.defer(ephemeral=True)
+        async with self.ragebait_guard:
+            if key in self.ragebait_sessions:
+                await interaction.followup.send(embed=error("A session or nickname backup already exists. Use /unragebait first."),ephemeral=True)
+                return
+            msg=self.ragebait_permission_error(interaction.user,user)
+            if msg:
+                await interaction.followup.send(embed=error(msg),ephemeral=True)
+                return
+            session=RagebaitSession(interaction.user.id,user.nick,self.scramble_nickname(user.display_name),False)
+            pool=self.bot.get_cog("Economy").db.pool
+            async with pool.acquire() as c:
+                # Save the original nickname before changing Discord, including NULL.
+                await c.execute("INSERT INTO rc_ragebait VALUES($1,$2,$3,$4,$5,FALSE)",
+                                *key,session.moderator_id,session.original_nick,session.scrambled_nick)
+            self.ragebait_sessions[key]=session
+            try:
+                await user.edit(nick=session.scrambled_nick,reason=f"Rockstar ragebait by {interaction.user.id}")
+            except discord.HTTPException:
+                await interaction.followup.send(embed=error("Discord refused the nickname change. No active moderation was started; use /unragebait to clear the backup."),ephemeral=True)
+                return
+            async with pool.acquire() as c:
+                await c.execute("UPDATE rc_ragebait SET active=TRUE WHERE guild_id=$1 AND member_id=$2",*key)
+            session=replace(session,active=True)
+            self.ragebait_sessions[key]=session
+            self.launch_ragebait(interaction.guild,key,session)
+        await interaction.followup.send(embed=success("Ragebait enabled. New messages will be removed in permitted channels, the server nickname is scrambled, and brief timeouts continue until /unragebait."),ephemeral=True)
 
     @discord.app_commands.guild_only()
     @discord.app_commands.command(name="unragebait",description="Disable ragebait")
-    @discord.app_commands.checks.has_permissions(moderate_members=True)
+    @discord.app_commands.checks.has_permissions(moderate_members=True,manage_messages=True,manage_nicknames=True)
     async def unragebait(self,interaction,user:discord.Member):
         allowed,msg=can_target(interaction.user,user)
         if not allowed:
             await interaction.response.send_message(embed=error(msg),ephemeral=True)
             return
-        task=self.ragebait_tasks.pop((interaction.guild_id,user.id),None)
-        if task is None:
-            await interaction.response.send_message(embed=error("Ragebait is not active."),ephemeral=True)
-            return
-        task.cancel()
-        # The brief timeout expires naturally; do not remove normal mutes.
-        await interaction.response.send_message(embed=success("Ragebait disabled. Any five-second timeout will expire naturally."),ephemeral=True)
+        key=(interaction.guild_id,user.id)
+        await interaction.response.defer(ephemeral=True)
+        async with self.ragebait_guard:
+            session=self.ragebait_sessions.get(key)
+            if session is None:
+                await interaction.followup.send(embed=error("Ragebait is not active."),ephemeral=True)
+                return
+            pool=self.bot.get_cog("Economy").db.pool
+            async with pool.acquire() as c:
+                await c.execute("UPDATE rc_ragebait SET active=FALSE WHERE guild_id=$1 AND member_id=$2",*key)
+            self.ragebait_sessions[key]=replace(session,active=False)
+            task=self.ragebait_tasks.pop(key,None)
+            if task is not None:
+                task.cancel()
+                await asyncio.gather(task,return_exceptions=True)
+            # Preserve unrelated nickname changes made after the original command.
+            if user.nick==session.scrambled_nick:
+                try:
+                    await user.edit(nick=session.original_nick,reason=f"Rockstar unragebait by {interaction.user.id}")
+                except discord.HTTPException:
+                    await interaction.followup.send(embed=error("Message deletion and timeout cycling stopped. Discord refused nickname restoration; the backup is saved. Retry /unragebait after checking permissions."),ephemeral=True)
+                    return
+                restored="Original server nickname restored."
+            else:
+                restored="The server nickname was already changed, so the newer nickname was left intact."
+            async with pool.acquire() as c:
+                await c.execute("DELETE FROM rc_ragebait WHERE guild_id=$1 AND member_id=$2",*key)
+            self.ragebait_sessions.pop(key,None)
+        # The brief timeout expires naturally; do not remove independent mutes.
+        await interaction.followup.send(embed=success(f"Ragebait disabled. {restored} Any five-second timeout will expire naturally."),ephemeral=True)
 
 
     # ==========================

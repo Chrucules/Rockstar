@@ -811,6 +811,92 @@ class FoundationTests(unittest.IsolatedAsyncioTestCase):
         await new.on_member_join(member)
         member.add_roles.assert_not_awaited()
 
+    async def test_ragebait_message_and_nickname_recovery_after_restart(self):
+        import discord
+        from cogs.moderation import Moderation
+        perms=discord.Permissions(moderate_members=True,manage_messages=True,manage_nicknames=True)
+        guild=SimpleNamespace(id=1,owner_id=999,
+            me=SimpleNamespace(top_role=100,guild_permissions=perms))
+        moderator=SimpleNamespace(id=10,guild=guild,top_role=50,guild_permissions=perms)
+        member=SimpleNamespace(id=71,guild=guild,top_role=10,guild_permissions=discord.Permissions.none(),
+            bot=False,nick=None,display_name="Rockstar",is_timed_out=lambda:False,timeout=AsyncMock())
+        async def change_nick(*,nick,reason):
+            member.nick=nick
+        member.edit=AsyncMock(side_effect=change_nick)
+        guild.get_member=lambda uid:{10:moderator,71:member}.get(uid)
+        self.bot.get_guild=lambda gid:guild if gid==1 else None
+        channel=SimpleNamespace(permissions_for=lambda actor:actor.guild_permissions)
+        def interaction():
+            i=self.interaction(10)
+            i.user=moderator
+            i.guild=guild
+            i.response.send_message=AsyncMock()
+            return i
+        def message(author=member, in_guild=guild):
+            return SimpleNamespace(guild=in_guild,author=author,channel=channel,content="hello",delete=AsyncMock())
+        before=Moderation(self.bot)
+        await before.cog_load()
+        self.addCleanup(before.cog_unload)
+        await before.ragebait.callback(before,interaction(),member)
+        self.assertNotEqual(member.nick,"Rockstar")
+        scrambled=member.nick
+        self.assertTrue(before.ragebait_sessions[1,71].active)
+        # Do not replace the original nickname backup on repeated activation.
+        await before.ragebait.callback(before,interaction(),member)
+        self.assertEqual(member.edit.await_count,1)
+        before.cog_unload()
+        restarted=Moderation(self.bot)
+        await restarted.cog_load()
+        self.addCleanup(restarted.cog_unload)
+        self.assertFalse(restarted.ragebait_tasks)
+        self.assertEqual(restarted.ragebait_sessions[1,71].scrambled_nick,scrambled)
+        self.assertIsNone(restarted.ragebait_sessions[1,71].original_nick)
+        # On reconnect, a refused timeout must not disable message moderation.
+        member.timeout.side_effect=discord.Forbidden(SimpleNamespace(status=403,reason="Forbidden"),"test")
+        await restarted.on_ready()
+        await restarted.ragebait_tasks[1,71]
+        self.assertNotIn((1,71),restarted.ragebait_tasks)
+        self.assertTrue(restarted.ragebait_sessions[1,71].active)
+        member.timeout.side_effect=None
+        target_msg=message()
+        await restarted.on_message(target_msg)
+        target_msg.delete.assert_awaited_once()
+        for excluded in (message(in_guild=SimpleNamespace(id=2)),message(in_guild=None),
+                         message(author=SimpleNamespace(id=72,bot=False)),message(author=SimpleNamespace(id=71,bot=True))):
+            await restarted.on_message(excluded)
+            excluded.delete.assert_not_awaited()
+        # A lost moderator permission or channel override prevents deletion.
+        moderator.guild_permissions=discord.Permissions(moderate_members=True)
+        blocked=message()
+        await restarted.on_message(blocked)
+        blocked.delete.assert_not_awaited()
+        moderator.guild_permissions=perms
+        blocked.channel=SimpleNamespace(permissions_for=lambda _:discord.Permissions.none())
+        await restarted.on_message(blocked)
+        blocked.delete.assert_not_awaited()
+        # A failed restoration still stops the session, and keeps the backup for retry.
+        member.edit.side_effect=discord.Forbidden(SimpleNamespace(status=403,reason="Forbidden"),"test")
+        await restarted.unragebait.callback(restarted,interaction(),member)
+        self.assertFalse(restarted.ragebait_sessions[1,71].active)
+        after=message()
+        await restarted.on_message(after)
+        after.delete.assert_not_awaited()
+        async with self.db.pool.acquire() as c:
+            self.assertFalse(await c.fetchval("SELECT active FROM rc_ragebait WHERE member_id=71"))
+        member.edit.side_effect=change_nick
+        await restarted.unragebait.callback(restarted,interaction(),member)
+        self.assertIsNone(member.nick)
+        self.assertNotIn((1,71),restarted.ragebait_sessions)
+        # A later unrelated nickname edit is not overwritten on deactivation.
+        member.nick="New nickname"
+        member.display_name=member.nick
+        await restarted.ragebait.callback(restarted,interaction(),member)
+        member.nick="Moderator-approved replacement"
+        await restarted.unragebait.callback(restarted,interaction(),member)
+        self.assertEqual(member.nick,"Moderator-approved replacement")
+        async with self.db.pool.acquire() as c:
+            self.assertEqual(await c.fetchval("SELECT count(*) FROM rc_ragebait"),0)
+
     async def test_persistent_games_recover_after_database_pool_reopen(self):
         from cogs.blackjack import Blackjack
         from cogs.mines import Mines
