@@ -570,40 +570,74 @@ class Moderation(commands.Cog):
     @discord.app_commands.guild_only()
     @discord.app_commands.command(
         name="ban",
-        description="Ban a user"
+        description="Ban a user and notify them of the reason"
     )
+    @discord.app_commands.describe(user="Member to ban", reason="Reason for the ban")
     @discord.app_commands.checks.has_permissions(ban_members=True)
     async def ban(
         self,
         interaction,
-        user: discord.Member
+        user: discord.Member,
+        reason: str
     ):
-
-        allowed, msg = can_target(
-            interaction.user,
-            user
-        )
-
+        allowed, msg = can_target(interaction.user, user)
         if not allowed:
-
-            await interaction.response.send_message(
-                embed=error(msg),
-                ephemeral=True
-            )
-
+            await interaction.response.send_message(embed=error(msg), ephemeral=True)
             return
 
-
-        await user.ban(delete_message_seconds=0)
-        self.report_protected_action(interaction, "Rockstar /ban")
-
-
-        await interaction.response.send_message(
-            embed=success(
-                f"{user.mention} banned."
+        reason = reason.strip()
+        if not reason or len(reason) > 512:
+            await interaction.response.send_message(
+                embed=error("Provide a ban reason between 1 and 512 characters."),
+                ephemeral=True
             )
-        )
+            return
 
+        if not interaction.guild.me.guild_permissions.ban_members:
+            await interaction.response.send_message(
+                embed=error("I do not have permission to ban members."),
+                ephemeral=True
+            )
+            return
+
+        await interaction.response.defer()
+
+        # Notify before removing the shared server, which may prevent further DMs.
+        notice = None
+        try:
+            notice = await asyncio.wait_for(
+                user.send(
+                    f"You were banned for: {reason}\nServer: {interaction.guild.name}",
+                    allowed_mentions=discord.AllowedMentions.none()
+                ),
+                timeout=8
+            )
+        except (discord.HTTPException, asyncio.TimeoutError):
+            pass
+
+        try:
+            await user.ban(reason=reason, delete_message_seconds=0)
+        except discord.HTTPException:
+            if notice is not None:
+                try:
+                    await notice.edit(
+                        content=f"Correction: The ban from {interaction.guild.name} could not be completed.",
+                        allowed_mentions=discord.AllowedMentions.none()
+                    )
+                except discord.HTTPException:
+                    logging.getLogger(__name__).warning("Could not correct failed ban notice for %s", user.id)
+            await interaction.followup.send(
+                embed=error("Discord could not ban this member. Check my permissions and role position."),
+                ephemeral=True
+            )
+            return
+
+        self.report_protected_action(interaction, "Rockstar /ban")
+        dm_status = "Ban reason sent by DM." if notice is not None else "Could not confirm delivery of the ban reason by DM."
+        await interaction.followup.send(
+            embed=success(f"{user.mention} banned.\n{dm_status}"),
+            allowed_mentions=discord.AllowedMentions.none()
+        )
 
 
     @discord.app_commands.guild_only()
