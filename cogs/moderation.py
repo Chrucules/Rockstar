@@ -289,7 +289,7 @@ class Moderation(commands.Cog):
             return
 
 
-        await user.ban()
+        await user.ban(delete_message_seconds=0)
 
 
         await interaction.response.send_message(
