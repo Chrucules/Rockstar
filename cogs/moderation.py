@@ -34,6 +34,8 @@ class Moderation(commands.Cog):
         self.ragebait_tasks={}
         self.ragebait_sessions={}
         self.ragebait_guard=asyncio.Lock()
+        self.skull_sessions={}
+        self.skull_guard=asyncio.Lock()
         self.deleted_messages=OrderedDict()
         self.edited_messages=OrderedDict()
         self.channel_lock=asyncio.Lock()
@@ -87,6 +89,12 @@ class Moderation(commands.Cog):
             self.ragebait_sessions={(row["guild_id"],row["member_id"]):RagebaitSession(
                 row["moderator_id"],row["original_nick"],row["scrambled_nick"],row["active"])
                 for row in rows}
+            await c.execute("""CREATE TABLE IF NOT EXISTS rc_skull_sessions (
+                guild_id BIGINT NOT NULL,member_id BIGINT NOT NULL,
+                moderator_id BIGINT NOT NULL,
+                PRIMARY KEY(guild_id,member_id))""")
+            rows=await c.fetch("SELECT guild_id,member_id,moderator_id FROM rc_skull_sessions")
+            self.skull_sessions={(row["guild_id"],row["member_id"]):row["moderator_id"] for row in rows}
         self.voice_sweep_task=asyncio.create_task(self.voice_sweep_loop())
 
     @commands.Cog.listener()
@@ -170,6 +178,7 @@ class Moderation(commands.Cog):
         if self.blocked_phrase(message.content):
             await self.delete_blocked_message(message)
             return
+        await self.react_skull(message)
         session=self.ragebait_sessions.get((message.guild.id,message.author.id))
         if session is None or not session.active:
             return
@@ -186,6 +195,82 @@ class Moderation(commands.Cog):
             pass
         except discord.HTTPException:
             logging.getLogger(__name__).warning("Ragebait message deletion refused in guild %s",message.guild.id)
+
+    @staticmethod
+    def skull_permission_error(moderator,member):
+        if moderator is None or member is None or member.guild.me is None:
+            return "The member, moderator or bot is unavailable."
+        if not moderator.guild_permissions.manage_messages:
+            return "You need Manage Messages to use this command."
+        if member.bot or member.guild_permissions.administrator:
+            return "This action cannot target a bot or administrator."
+        allowed,msg=can_target(moderator,member)
+        return None if allowed else msg
+
+    async def react_skull(self,message):
+        key=(message.guild.id,message.author.id)
+        moderator_id=self.skull_sessions.get(key)
+        if moderator_id is None:
+            return
+        moderator=message.guild.get_member(moderator_id)
+        if self.skull_permission_error(moderator,message.author):
+            return
+        if not message.channel.permissions_for(moderator).manage_messages:
+            return
+        permissions=message.channel.permissions_for(message.guild.me)
+        if not (permissions.view_channel and permissions.read_message_history and permissions.add_reactions):
+            return
+        if self.skull_sessions.get(key)!=moderator_id:
+            return
+        try:
+            await message.add_reaction("💀")
+        except discord.HTTPException:
+            # Deleted messages or channels with changed permissions must not break the listener.
+            pass
+
+    @discord.app_commands.guild_only()
+    @discord.app_commands.default_permissions(manage_messages=True)
+    @discord.app_commands.command(name="skull",description="Automatically react with a skull to a member's new messages")
+    async def skull(self,interaction: discord.Interaction,user: discord.Member):
+        failure=self.skull_permission_error(interaction.user,user)
+        if failure:
+            await interaction.response.send_message(embed=error(failure),ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        key=(interaction.guild_id,user.id)
+        async with self.skull_guard:
+            async with self.bot.get_cog("Economy").db.pool.acquire() as c:
+                await c.execute("""INSERT INTO rc_skull_sessions (guild_id,member_id,moderator_id)
+                    VALUES ($1,$2,$3) ON CONFLICT (guild_id,member_id)
+                    DO UPDATE SET moderator_id=EXCLUDED.moderator_id""",*key,interaction.user.id)
+            self.skull_sessions[key]=interaction.user.id
+        await interaction.followup.send(embed=success(f"💀 Auto-reactions enabled for {user.mention}. Use /skullstop to stop."),ephemeral=True)
+
+    @discord.app_commands.guild_only()
+    @discord.app_commands.default_permissions(manage_messages=True)
+    @discord.app_commands.command(name="skullstop",description="Stop skull reactions for a member, or everyone in this server")
+    async def skullstop(self,interaction: discord.Interaction,user: discord.Member | None=None):
+        if not interaction.user.guild_permissions.manage_messages:
+            await interaction.response.send_message(embed=error("You need Manage Messages to use this command."),ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        guild_id=interaction.guild_id
+        async with self.skull_guard:
+            async with self.bot.get_cog("Economy").db.pool.acquire() as c:
+                if user is not None:
+                    await c.execute("DELETE FROM rc_skull_sessions WHERE guild_id=$1 AND member_id=$2",guild_id,user.id)
+                else:
+                    await c.execute("DELETE FROM rc_skull_sessions WHERE guild_id=$1",guild_id)
+            keys=[key for key in self.skull_sessions if key[0]==guild_id and (user is None or key[1]==user.id)]
+            for key in keys:
+                self.skull_sessions.pop(key,None)
+        if not keys:
+            message="No matching skull auto-reactions were active."
+        elif user is None:
+            message=f"💀 Stopped skull auto-reactions for {len(keys)} member(s) in this server."
+        else:
+            message=f"💀 Stopped skull auto-reactions for {user.mention}."
+        await interaction.followup.send(embed=success(message),ephemeral=True)
 
     @staticmethod
     def assignable_role(guild,role):
