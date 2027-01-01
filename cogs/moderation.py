@@ -13,7 +13,7 @@ from utils.embeds import section_helpers
 create_embed, success, error, info = section_helpers("Security")
 from utils.permissions import can_target
 from utils.protection import dangerous
-from config import OWNER_ID
+from config import OWNER_ID, TEST_GUILD_ID
 
 
 _BLOCKED_PHRASES = re.compile(r"\b(?:lily|at\s+ease)\b", re.IGNORECASE)
@@ -36,6 +36,8 @@ class Moderation(commands.Cog):
         self.ragebait_guard=asyncio.Lock()
         self.skull_sessions={}
         self.skull_guard=asyncio.Lock()
+        self.skull_registration_guard=asyncio.Lock()
+        self.skull_registered=set()
         self.deleted_messages=OrderedDict()
         self.edited_messages=OrderedDict()
         self.channel_lock=asyncio.Lock()
@@ -230,7 +232,6 @@ class Moderation(commands.Cog):
 
     @discord.app_commands.guild_only()
     @discord.app_commands.default_permissions(manage_messages=True)
-    @discord.app_commands.command(name="skull",description="Automatically react with a skull to a member's new messages")
     async def skull(self,interaction: discord.Interaction,user: discord.Member):
         failure=self.skull_permission_error(interaction.user,user)
         if failure:
@@ -248,7 +249,6 @@ class Moderation(commands.Cog):
 
     @discord.app_commands.guild_only()
     @discord.app_commands.default_permissions(manage_messages=True)
-    @discord.app_commands.command(name="skullstop",description="Stop skull reactions for a member, or everyone in this server")
     async def skullstop(self,interaction: discord.Interaction,user: discord.Member | None=None):
         if not interaction.user.guild_permissions.manage_messages:
             await interaction.response.send_message(embed=error("You need Manage Messages to use this command."),ephemeral=True)
@@ -271,6 +271,32 @@ class Moderation(commands.Cog):
         else:
             message=f"💀 Stopped skull auto-reactions for {user.mention}."
         await interaction.followup.send(embed=success(message),ephemeral=True)
+
+    async def register_skull_commands(self,guild):
+        # Discord limits global slash commands to 100. These two are guild-local.
+        # Staging copies its full global catalog into one guild.
+        if TEST_GUILD_ID is not None:
+            return
+        async with self.skull_registration_guard:
+            if guild.id in self.skull_registered:
+                return
+            for name,description,callback in (
+                ("skull","Automatically react with a skull to a member's new messages",self.skull),
+                ("skullstop","Stop skull reactions for a member, or everyone in this server",self.skullstop),
+            ):
+                command=discord.app_commands.Command(name=name,description=description,callback=callback)
+                self.bot.tree.add_command(command,guild=guild,override=True)
+            try:
+                await self.bot.tree.sync(guild=guild)
+            except discord.HTTPException:
+                logging.getLogger(__name__).warning("Skull command sync failed in guild %s",guild.id)
+                return
+            self.skull_registered.add(guild.id)
+            print(f"Registered skull commands in guild {guild.id}")
+
+    @commands.Cog.listener()
+    async def on_guild_join(self,guild):
+        await self.register_skull_commands(guild)
 
     @staticmethod
     def assignable_role(guild,role):
@@ -920,6 +946,8 @@ class Moderation(commands.Cog):
 
     @commands.Cog.listener()
     async def on_ready(self):
+        for guild in self.bot.guilds:
+            await self.register_skull_commands(guild)
         # Saved sessions survive a bot restart; restart only their timeout tasks.
         for key,session in list(self.ragebait_sessions.items()):
             guild=self.bot.get_guild(key[0])
