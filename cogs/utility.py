@@ -223,7 +223,7 @@ class Utility(commands.Cog):
     async def userinfo(
         self,
         interaction: discord.Interaction,
-        user: discord.Member = None
+        user: discord.User = None
     ):
 
         user = user or interaction.user

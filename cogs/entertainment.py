@@ -26,7 +26,7 @@ class Entertainment(commands.Cog):
         await self.send(interaction,mode.value.title(),secrets.choice(prompts[mode.value]))
 
     @app_commands.command(description="Generate a fictional compatibility score")
-    async def ship(self,interaction:discord.Interaction,first:discord.Member,second:discord.Member):
+    async def ship(self,interaction:discord.Interaction,first:discord.User,second:discord.User):
         await self.send(interaction,"Ship",f"{first.mention} + {second.mention}: **{secrets.randbelow(101)}%** (just for fun)")
 
     @app_commands.command(description="Guess a random number from one to ten")
@@ -36,3 +36,4 @@ class Entertainment(commands.Cog):
 
 async def setup(bot):
     await bot.add_cog(Entertainment(bot))
+

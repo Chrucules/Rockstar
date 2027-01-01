@@ -2,6 +2,7 @@
 import discord
 from discord.ext import commands
 from config import EMBED_COLOR, FOOTER_TEXT, OWNER_ID
+from utils.dm_commands import DM_COMMANDS
 
 CATEGORIES = (
     ("Moderation", ("Moderation",),"🛡️"),
@@ -36,7 +37,7 @@ def flatten(command):
     else:
         yield command
 
-def catalog(bot,owner):
+def catalog(bot,owner,dm=False):
     grouped={}
     mapped=set()
     for category,names,emoji in CATEGORIES:
@@ -48,6 +49,8 @@ def catalog(bot,owner):
             cog=bot.get_cog(name)
             if cog:
                 for entry in cog.get_app_commands():
+                    if dm and entry.name not in DM_COMMANDS:
+                        continue
                     for c in flatten(entry):
                         lines.append((c.qualified_name,c.description))
         if lines:
@@ -56,6 +59,8 @@ def catalog(bot,owner):
     for name,cog in bot.cogs.items():
         if name not in mapped:
             for entry in cog.get_app_commands():
+                if dm and entry.name not in DM_COMMANDS:
+                    continue
                 for c in flatten(entry):
                     other.append((c.qualified_name,c.description))
     if other:
@@ -153,7 +158,7 @@ class Help(commands.Cog):
 
     @discord.app_commands.command(name="help",description="Browse Rockstar's commands by category")
     async def help(self,interaction:discord.Interaction):
-        categories=catalog(self.bot,interaction.user.id==OWNER_ID)
+        categories=catalog(self.bot,interaction.user.id==OWNER_ID,dm=interaction.guild_id is None)
         if not categories:
             await interaction.response.send_message("No commands are available yet.",ephemeral=True)
             return
@@ -163,3 +168,4 @@ class Help(commands.Cog):
 
 async def setup(bot):
     await bot.add_cog(Help(bot))
+

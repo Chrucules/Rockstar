@@ -7,6 +7,7 @@ from collections import deque
 
 import config
 from config import TOKEN
+from utils.dm_commands import configure_dm_commands
 
 
 intents = discord.Intents.all()
@@ -72,6 +73,8 @@ class Rockstar(commands.Bot):
             except Exception as exc:
                 raise RuntimeError(f"Extension failed: {filename}; command sync aborted") from exc
 
+        configure_dm_commands(self.tree)
+
         if config.TEST_GUILD_ID is not None:
             guild = discord.Object(id=config.TEST_GUILD_ID)
             self.tree.copy_global_to(guild=guild)
@@ -97,3 +100,4 @@ if __name__=="__main__":
     if not TOKEN or not TOKEN.strip():
         raise RuntimeError("DISCORD_TOKEN is required; set it in the deployment environment.")
     bot.run(TOKEN.strip())
+
